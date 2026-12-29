@@ -1,6 +1,6 @@
 # Screens: built as the mockup shows
 
-For a change to a screen in a repo with a folder in RS.AI's `projects/`. The autopilot refuses to publish or merge a PR that changes a screen file without this.
+For a change to a screen in a repo with a folder in RS.AI's `projects/`. The RS Autopilot refuses to publish or merge a PR that changes a screen file without this.
 
 ## Which PRs
 - A screen file: `.axaml`, `.xaml`, `.razor`, `.cshtml`, `.html`, `.css`, `.scss`, `.jsx`, `.tsx`, `.svg` or an Android `res/` file under `layout`, `drawable` or `values`, outside test folders, plus what the `Screen files:` line of the project's notes README adds. `Screen files: none` there turns this off.
@@ -11,7 +11,7 @@ A design note has `Screens:` under `## Feature`: `Screens: none`, or a line per 
 
 ```
 Screens:
-- Import: R3, mockup `20261225-mockups/import.png`
+- Import: R3, mockup `20261225-mockups/import.webp`
 ```
 
 A build from a note without `Screens:` adds it before it changes code.
@@ -20,11 +20,11 @@ A build from a note without `Screens:` adds it before it changes code.
 - A new screen or a new layout first gets a mockup, which the user approves through the questions file.
 - A small change to a screen that exists: the reference is a picture of that screen on `main`, with a requirement that says what changes. No question.
 - The mockup counts together with the note's `## Decisions`: a difference the user chose is no finding.
-- A mockup PNG goes in the note's folder, at most 1,000,000 bytes (above that it does not sync). A project's notes may name another folder.
+- A mockup is saved as WebP at quality 85, not PNG: about half the bytes. It goes in the note's folder, at most 1,000,000 bytes (above that it does not sync). A project's notes may name another folder.
 - Before you write a screen, open each of its mockup pictures with your file reading tool, not only when you compare at the end.
 
 ## The pictures
-One built picture per mockup picture, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. Then write `screens.json` in that folder:
+One built picture per mockup picture, saved as WebP like the mockup, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. Then write `screens.json` in that folder:
 
 ```json
 {"head": "{sha of the commit the pictures were made at}",

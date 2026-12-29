@@ -6,4 +6,5 @@ A line `` Lokale map: `{folder name}` `` (Dutch for "local folder") in a project
 
 | Folder | What |
 |---|---|
+| [`claude-improvement/`](claude-improvement/README.md) | the outcomes of `/rs:improve` runs: one run file per run, the usage history per PC |
 | [`example/`](example/README.md) | an example: rename it or delete it |

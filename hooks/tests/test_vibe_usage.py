@@ -251,11 +251,11 @@ class VibeUsageTest(unittest.TestCase):
             "2025-01-15 12:00:00,desktop,p,f,build,c3,1.0,m,,primary,,,,,\n", encoding="utf-8")
         out = self.report("--device", "desktop", "--history-dir", str(history))
         self.assertIn("Limit hits since 2025-01-15: HTTP 429 x2, HTTP 402 x1 (2025-01-15: 429 x2 402 x1); "
-                      "autopilot failover rows: 402 x1, limit x1.", out)
+                      "RS Autopilot failover rows: 402 x1, limit x1.", out)
 
     def test_no_limit_hits_says_zero(self):
         make_session(self.home, "aaaaaaaa-1")
-        self.assertIn("Limit hits since 2025-01-15: HTTP 429 x0, HTTP 402 x0; autopilot failover rows: none.", self.report())
+        self.assertIn("Limit hits since 2025-01-15: HTTP 429 x0, HTTP 402 x0; RS Autopilot failover rows: none.", self.report())
 
     def test_disk_prints_nothing_when_small_and_a_line_when_large(self):
         logs = self.home / ".vibe" / "logs"

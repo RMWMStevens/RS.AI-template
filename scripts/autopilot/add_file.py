@@ -63,7 +63,7 @@ def read_json(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError) as e:
-        raise Refused(f"cannot read {path} ({e}): give the item folder as the autopilot's rules name it")
+        raise Refused(f"cannot read {path} ({e}): give the item folder as the RS Autopilot's rules name it")
 
 
 def holder(item_dir, repo, branch):

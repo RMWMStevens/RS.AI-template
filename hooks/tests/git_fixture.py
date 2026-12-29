@@ -1,9 +1,19 @@
 """Helpers for tests that build throwaway git repos: git without its automatic maintenance, a set of repos built once
-and copied for each test, and a removal that leaves nothing behind on Windows."""
+and copied for each test, a removal that leaves nothing behind on Windows, and a loader that runs a script file as a
+module."""
+import importlib.util
 import os
 import shutil
 import stat
 from pathlib import Path
+
+
+def load(name, path):
+    """Runs the Python file at `path` as a module called `name` and returns it."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def turn_off_git_maintenance():

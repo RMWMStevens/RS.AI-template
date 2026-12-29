@@ -40,26 +40,92 @@ class Loop(unittest.TestCase):
 
 
 class NightTests(Loop):
-    def test_auto_answers_off_makes_every_question_wait_until_it_is_on_again(self):
-        self.addCleanup(lambda: os.path.exists(ap.AUTO_OFF) and os.remove(ap.AUTO_OFF))
-        s, item = self.asked()
+    def setUp(self):
+        super().setUp()
+        end = self.now.astimezone().date() + timedelta(days=1)
+        ap.write(ap.AUTO_ON, f"{end:%Y-%m-%d}\n")  # on for the whole test day, unless a test changes the flag
+        self.addCleanup(lambda: os.path.exists(ap.AUTO_ON) and os.remove(ap.AUTO_ON))
+
+    def status(self):
+        """`status` as it prints, on a saved empty state."""
+        ap.save(self.state())
+        self.addCleanup(lambda: base.exists(ap.STATE) and base.forget(ap.STATE))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            ap.cmd_auto_answers("off")
-            ap.cmd_auto_answers("off")  # twice is fine
-            ap.save(s)
             ap.cmd_status()
-        self.assertIn("Auto answers: off, every question waits for you", out.getvalue())
+        return out.getvalue()
+
+    def test_auto_answers_are_off_by_default_and_a_picture_question_waits_too(self):
+        os.remove(ap.AUTO_ON)
+        s, item = self.asked()
+        os.makedirs(ap.item_file(item["key"], "images"), exist_ok=True)
+        ap.write(os.path.join(ap.item_file(item["key"], "images"), "shot.png"), "png")
+        self.assertNotIn("Auto answers", self.status())
         self.assertFalse(self.answered(s, item))
         self.assertTrue(os.path.exists(ap.item_file(item["key"], "questions.json")))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+
+    def test_auto_answers_on_holds_until_09_00_and_ends_by_itself(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.cmd_auto_answers("on")  # at 01:00, so it ends today at 09:00
+        today = f"{self.now.astimezone():%Y-%m-%d}"
+        self.assertEqual(ap.read(ap.AUTO_ON).strip(), today)
+        self.assertIn("Auto answers are on until 09:00 local", out.getvalue())
+        self.assertIn("Auto answers: on until 09:00 local", self.status())
+        for hour, minute, sent in ((1, 0, True), (8, 59, True), (9, 0, False)):
+            with self.subTest(f"{hour}:{minute:02}"):
+                self.now = local(hour, minute)
+                s, item = self.asked()
+                self.assertEqual(self.answered(s, item), sent)
+        self.now = local(23, 30)  # 23:30 on the end date: inside the night window, but past its 09:00
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
+        self.assertNotIn("Auto answers", self.status())
+
+    def test_auto_answers_on_prints_the_end_even_when_the_flag_would_read_as_expired(self):
+        """The print builds the end from the day it wrote, so a flag that reads as expired (09:00 passed, or a
+        concurrent `off`) cannot crash it."""
+        with unittest.mock.patch.object(ap, "auto_answers_until", return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                ap.cmd_auto_answers("on")
+        self.assertIn("Auto answers are on until 09:00 local", out.getvalue())
+
+    def test_auto_answers_on_in_the_evening_holds_for_the_coming_night(self):
+        self.now = local(20)
+        with contextlib.redirect_stdout(io.StringIO()):
             ap.cmd_auto_answers("on")
-            ap.cmd_status()
-        self.assertNotIn("Auto answers: off", out.getvalue())
+        end = self.now.astimezone().date() + timedelta(days=1)
+        self.assertEqual(ap.read(ap.AUTO_ON).strip(), f"{end:%Y-%m-%d}")
+        end_local = datetime(end.year, end.month, end.day, 9).astimezone()
+        self.assertIn(f"Auto answers: on until {end_local:%a %d %b %H:%M} local", self.status())
+        self.now = local(23, 30)
+        s, item = self.asked()
         self.assertTrue(self.answered(s, item))
+        self.now = local(9, 0, day=25)
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
+
+    def test_auto_answers_off_ends_it_at_once(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.cmd_auto_answers("off")
+        self.assertEqual(out.getvalue().strip(), "Auto answers are off: every question waits for you.")
+        self.assertFalse(os.path.exists(ap.AUTO_ON))
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
         with self.assertRaises(SystemExit):
             ap.cmd_auto_answers("maybe")
+
+    def test_an_unreadable_flag_means_off(self):
+        ap.write(ap.AUTO_ON, "not a date\n")
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
+
+    def test_an_expired_flag_means_off(self):
+        ap.write(ap.AUTO_ON, f"{self.now.astimezone().date() - timedelta(days=1):%Y-%m-%d}\n")
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
+        self.now = local(23, 30, day=23)  # 23:30 on the end date: inside the night window, but past its 09:00
+        s, item = self.asked()
+        self.assertFalse(self.answered(s, item))
 
     def asked(self, *questions, stage="build", ago=16, **extra):
         """A feature whose chat has asked `questions` `ago` minutes before now."""

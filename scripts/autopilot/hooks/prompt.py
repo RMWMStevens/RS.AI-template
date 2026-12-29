@@ -41,7 +41,7 @@ def split_rules(text, stage):
     m = STAGES.search(text)
     keep = STAGE_PARTS[stage]
     part = "".join(p.group(0) for p in PART.finditer(m.group(0)) if p.group(1) in keep)
-    common = (text[:m.start()] + f"## The stages\nThe part for your stage comes as context of its own: \"Autopilot: "
+    common = (text[:m.start()] + f"## The stages\nThe part for your stage comes as context of its own: \"RS Autopilot: "
               f"the {stage} stage\".\n\n" + text[m.end():])
     return common, "## The stages\n" + part
 
@@ -61,9 +61,9 @@ def context(key, stage, home, part="common"):
     for k, v in facts.items():
         text = text.replace(k, v)
     if part == "stage":
-        return (f"Autopilot: the {stage} stage of the feature \"{facts['{title}']}\". Part of the autopilot's rules for "
+        return (f"RS Autopilot: the {stage} stage of the feature \"{facts['{title}']}\". Part of the RS Autopilot's rules for "
                 f"this chat; where they differ from the command and RS.AI's rules, these win.\n\n{text}")
-    return (f"Autopilot: this chat works the feature \"{facts['{title}']}\" unattended, stage {stage}. Follow these rules "
+    return (f"RS Autopilot: this chat works the feature \"{facts['{title}']}\" unattended, stage {stage}. Follow these rules "
             f"on top of the command and RS.AI's rules; where they differ, these win.\n\n{text}")
 
 
@@ -74,10 +74,10 @@ def mine(key, home):
     text = read(path).strip()
     if not text:
         return None
-    text = ("## My own rules for the autopilot\nFollow these on top of the stage rules, the command and RS.AI's rules; "
+    text = ("## My own rules for the RS Autopilot\nFollow these on top of the stage rules, the command and RS.AI's rules; "
             "where they differ, these win.\n\n" + text)
     if len(text) > LIMIT:
-        return f"My own rules for the autopilot are in `{path}`, too long to add here: read the whole file now and follow it."
+        return f"My own rules for the RS Autopilot are in `{path}`, too long to add here: read the whole file now and follow it."
     return text
 
 

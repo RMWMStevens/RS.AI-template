@@ -1,6 +1,5 @@
 """The lock on the test phone (scripts/phone_lock.py) and its guard in hooks/check-destructive-git.py. Every test uses a
 home folder of its own, so it never reads or takes the real lock."""
-import importlib.util
 import json
 import os
 import subprocess
@@ -9,18 +8,11 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from git_fixture import remove_tree  # noqa: E402
+from git_fixture import load, remove_tree  # noqa: E402
 
 RS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(RS, "scripts", "phone_lock.py")
 HOOK = os.path.join(RS, "hooks", "check-destructive-git.py")
-
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 lock = load("phone_lock_under_test", SCRIPT)

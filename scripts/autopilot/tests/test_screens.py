@@ -317,13 +317,16 @@ class BriefTests(Repo):
         brief = ap.review_brief(item, v, 1, "a" * 40)
         self.assertIn("mockup `C:/m/import.png`", brief)
         self.assertIn(f"built `{(folder / 'built.png').as_posix()}`", brief)
+        self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
         self.assertNotIn("identical:", brief)
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "screens": [
             {"name": "Import", "mockup": "m.png", "built": "built.png", "verdict": "matches",
              "identical": "two real screenshots"}]}), encoding="utf-8")
         self.assertIn("differences: none; identical: two real screenshots", ap.review_brief(item, v, 1, "a" * 40))
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "noChange": "only words"}), encoding="utf-8")
-        self.assertIn('nobody sees a difference: "only words"', ap.review_brief(item, v, 1, "a" * 40))
+        brief = ap.review_brief(item, v, 1, "a" * 40)
+        self.assertIn('nobody sees a difference: "only words"', brief)
+        self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
 
 
 class DeviceWaitTests(unittest.TestCase):

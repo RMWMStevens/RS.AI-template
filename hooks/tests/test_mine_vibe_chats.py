@@ -139,7 +139,7 @@ class MineVibeChatsTest(unittest.TestCase):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         out = result.stdout
-        self.assertIn("## Autopilot Vibe runs since", out)
+        self.assertIn("## RS Autopilot Vibe runs since", out)
         self.assertIn("01-build · 30 min · 2 tool calls · 1 denied (bash) · limit exit 3, deadline, interrupted", out)
         self.assertIn("asked questions", out)
         self.assertIn("FAILOVER followed", out)
@@ -148,7 +148,7 @@ class MineVibeChatsTest(unittest.TestCase):
         self.assertIn("failovers 1", out)
         self.assertIn("design · claude-opus-5-5 · $1.50 · 1 resumes · 1 QUESTIONS · ended: STOPPED", out)
         self.assertNotIn("secret work reason", out)
-        self.assertIn("2 autopilot Vibe runs and 1 Claude stage chats", result.stderr)
+        self.assertIn("2 RS Autopilot Vibe runs and 1 Claude stage chats", result.stderr)
 
     def test_a_checks_only_step_is_no_run_and_a_chat_without_an_end_is_still_open(self):
         self.chat()
@@ -194,8 +194,8 @@ class MineVibeChatsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("02-review1 · ", result.stdout)
         self.assertIn("running or never ended", result.stdout)
-        self.assertIn("## Autopilot Claude stage chats", result.stdout)
-        self.assertIn("2 autopilot Vibe runs and 1 Claude stage chats", result.stderr)
+        self.assertIn("## RS Autopilot Claude stage chats", result.stdout)
+        self.assertIn("2 RS Autopilot Vibe runs and 1 Claude stage chats", result.stderr)
 
     def test_a_resumed_run_counts_only_its_own_entries(self):
         self.chat()
@@ -217,7 +217,7 @@ class MineVibeChatsTest(unittest.TestCase):
         self.chat()
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("No autopilot runs on this PC", result.stderr)
+        self.assertIn("No RS Autopilot runs on this PC", result.stderr)
 
 
 if __name__ == "__main__":

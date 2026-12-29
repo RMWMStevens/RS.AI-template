@@ -198,7 +198,8 @@ def project_links(projects: Path) -> dict:
     hooks/tests/test_gallery.py) load this too: after a change, also run their tests."""
     links, readmes = {}, []
     for folder, subfolders, files in os.walk(projects):
-        subfolders[:] = [name for name in subfolders if not WORK_FOLDER.match(name)]  # most of projects/: 33 ms to scan them all
+        # most of projects/: 33 ms to scan them all; a `work` folder holds scratch copies of the tree, never a project
+        subfolders[:] = [name for name in subfolders if not WORK_FOLDER.match(name) and name.lower() != "work"]
         readmes += [Path(folder) / name for name in files if name.lower() == "readme.md"]
     for readme in sorted(readmes):
         text = readme.read_text(encoding="utf-8", errors="replace").replace("\0", "")  # NULs: UTF-16, as `>` of PowerShell 5.1 writes

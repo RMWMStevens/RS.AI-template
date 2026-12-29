@@ -2,6 +2,8 @@
 
 Part of `commands/autopilot.md`, step 4: read that command first, `{RS}` and `autopilot.py` mean what it says there.
 
+At night (23:00 to 09:00) every question in the rows below goes as a numbered list in the chat instead of `AskUserQuestion`, with no popup; a push is fine.
+
 | Line | Do |
 |---|---|
 | `HELD {key} …` | The stage chat ended without its result, often on a plain-text question. When the line says Claude Code is signed out, tell me to run the login command the line names (such as `claude auth login`) in a terminal before I answer. Run the logs command the line names (such as `claude logs {chat id}`) and show me its last message in a few lines. For a stage on Vibe (the line says it runs on Vibe, the chat id is `vibe-…`) there is no chat to read: read `final.md` and `exit.json` in the last folder of `~/.rs-autopilot/items/{key}/vibe/`. Ask what to reply (`AskUserQuestion`), write the reply to the feature's `answers.md`, then run `autopilot.py answer {key}` (for a hold that says it retries, any short text does). A hold for a price limit: say what the step was doing and what is done, and offer `Go on, only {a smaller part}` (recommended), `Go on` and `Stop` (`drop`). |

@@ -9,14 +9,14 @@ context and all tool results. Pasted blocks in tags become "[pasted]". After the
 with the chat's outcome: its last reply (cut to 300 characters) and how many tool calls a hook denied.
 
 Then two sections from the autopilot's own records (~/.rs-autopilot, or RS_AUTOPILOT_HOME), for runs since the start date:
-- "Autopilot Vibe runs": one line per `vibe -p` step of the Vibe builder (items/{key}/vibe/{nn}-{step}/), from its
+- "RS Autopilot Vibe runs": one line per `vibe -p` step of the Vibe builder (items/{key}/vibe/{nn}-{step}/), from its
   exit.json (start, end, kind, exit code, stop reason, problems, checks), export.json (model steps, subagents, tokens at
   list price with the subagents' added, as vibe-usage.py counts them), out.json (tool calls; denials by the guard hook)
   and final.md (the last reply, cut to 200 characters; for a review step, its findings). A Claude Opus review round 1
   (claude.json) is a line too. "failover" marks a run after which autopilot.log reports a FAILOVER. Then per project:
   runs, median and total minutes, $, denials, failovers, checks that failed after a run, and the run kinds counted.
   A step that only ran the checks is no run: it counts in the failed checks and the time per step.
-- "Autopilot Claude stage chats": one line per stage chat in autopilot.log: stage, $, models, first-round findings,
+- "RS Autopilot Claude stage chats": one line per stage chat in autopilot.log: stage, $, models, first-round findings,
   resumes, the questions, permission prompts and held results it reported, and how it ended. Its work time is in
   claude-usage.py's share table, so it is not repeated here.
 A project is named as the autopilot's cost file names it (autopilot.py project_of): a repo with no folder in RS.AI's
@@ -356,18 +356,18 @@ def chat_summary(chats: list) -> list:
 def print_autopilot(since: date) -> tuple:
     """Prints the two autopilot sections. Returns (Vibe runs, Claude chats) counted."""
     if not (AUTOPILOT_HOME / "items").is_dir():
-        print(f"No autopilot runs on this PC: {AUTOPILOT_HOME / 'items'} does not exist.", file=sys.stderr)
+        print(f"No RS Autopilot runs on this PC: {AUTOPILOT_HOME / 'items'} does not exist.", file=sys.stderr)
         return 0, 0
     autopilot, vibe_run, vibe_usage = load("autopilot/autopilot.py"), load("vibe_run.py"), load("vibe-usage.py")
     runs = vibe_runs(since, autopilot, vibe_run, vibe_usage)
-    print(f"## Autopilot Vibe runs since {since.isoformat()} (minutes are wall time; $ is a list-price estimate)")
+    print(f"## RS Autopilot Vibe runs since {since.isoformat()} (minutes are wall time; $ is a list-price estimate)")
     for run in sorted(runs, key=lambda r: r["start"]):
         print(run_line(run))
     print("\nPer project:")
     for line in run_summary(runs):
         print(line)
     chats = claude_chats(since, autopilot)
-    print(f"\n## Autopilot Claude stage chats since {since.isoformat()} (work time: claude-usage.py's share table)")
+    print(f"\n## RS Autopilot Claude stage chats since {since.isoformat()} (work time: claude-usage.py's share table)")
     for chat in chats:
         print(chat_line(chat))
     print("\nPer project and stage:")
@@ -411,7 +411,7 @@ def main() -> None:
     left_out = (f"; left out: {prompts} prompt{'' if prompts == 1 else 's'} of a `vibe -p` run" if prompts else "") \
         + (f"; {unknown} message{'' if unknown == 1 else 's'} with an unknown id kind (format changed?)" if unknown else "")
     runs, stage_chats = print_autopilot(since)
-    print(f"{total} messages in {len(chats)} Vibe chats since {since.isoformat()}{left_out}; {runs} autopilot Vibe runs "
+    print(f"{total} messages in {len(chats)} Vibe chats since {since.isoformat()}{left_out}; {runs} RS Autopilot Vibe runs "
           f"and {stage_chats} Claude stage chats", file=sys.stderr)
 
 

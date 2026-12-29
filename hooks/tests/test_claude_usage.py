@@ -202,7 +202,7 @@ class ClaudeUsageTests(UsageCase):
     def test_every_chat_gets_a_kind_and_its_work_time_goes_to_the_model_that_worked(self):
         primary = self.home / ".claude"
         self.login(self.home / ".claude.json", PRIMARY_UUID)
-        hook = '{"additionalContext": "Autopilot: this chat works the feature \\"My Secret Feature\\" unattended, stage build. Follow"}'
+        hook = '{"additionalContext": "RS Autopilot: this chat works the feature \\"My Secret Feature\\" unattended, stage build. Follow"}'
         self.chat(primary, "st", [
             step("attachment", "st", "hook", 0, text=hook),
             step("user", "st", "p", 0, text="Autopilot, My Secret Feature (build): plan, build, verify"),
