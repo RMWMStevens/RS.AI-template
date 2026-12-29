@@ -1,0 +1,27 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Only in this public repo: a copy, a fork or a private repo would pay for the run
+    if: github.event.repository.name == 'RS.AI-template' && !github.event.repository.fork && !github.event.repository.private
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - run: python hooks/tests/run_parallel.py
+      - run: python hooks/tests/run_pii_fixtures.py
+      - run: python hooks/tests/run_secrets_fixtures.py

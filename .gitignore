@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+bin/
+obj/
+
+# My own instructions for this repo on one PC (rules/core.md: a project-only preference goes in CLAUDE.local.md)
+CLAUDE.local.md
+
+# What a script builds in a project folder: the sync would push it
+projects/**/work/

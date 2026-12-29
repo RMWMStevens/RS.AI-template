@@ -1,0 +1,34 @@
+{
+  "permissions": {
+    "defaultMode": "auto"
+  },
+  "autoMode": {
+    "environment": [
+      "**Use**: personal software projects on a home PC: apps, scripts and small web apps.",
+      "**Source control**: GitHub. Repos are private unless the remote shows otherwise. `main` is protected by convention: changes go through a branch and a PR that the user merges, or that Claude merges where the user's own rules allow it; no force-push.",
+      "**Secrets**: local gitignored files such as `.env`, `local.settings.json` and `appsettings.Development.json`. They never go into a commit, a log or a prompt.",
+      "**Cloud**: personal cloud accounts may exist. A resource, resource group or app name that contains `prod` or `production` is live.",
+      "**Trusted domains**: github.com, api.github.com, nuget.org, npmjs.com, pypi.org, learn.microsoft.com.",
+      "**Routine files**: `notes/` in each project holds working notes (feature note, plan, decisions); writing there is routine."
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Writes, deletes, restarts or deploys against cloud resources whose name contains prod or production"
+    ]
+  },
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["-I", "{RS}/hooks/allow-shell-commands.py"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
