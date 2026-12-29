@@ -174,7 +174,7 @@ Write the health file and the details, then answer with this and stop. It fits o
 ## 6. My picks
 I answer with numbers.
 - `{n} ✗` or "leave it": move the point to `## Settled` with my reason.
-- A pick becomes normal work. In a repo the autopilot works on (the project's README has a `Merging:` line): give the line I type in its running chat, `work on {title} (point {n} in {health file})`. Otherwise: small ones together on one branch, with a review and a PR (`rules/way-of-working.md`); a major one (needs a design, or changes behaviour, stored data or an interface) through `/rs:design`.
+- A pick becomes normal work. In a repo the RS Autopilot works on (the project's README has a `Merging:` line): give the line I type in its running chat, `work on {title} (point {n} in {health file})`. Otherwise: small ones together on one branch, with a review and a PR (`rules/way-of-working.md`); a major one (needs a design, or changes behaviour, stored data or an interface) through `/rs:design`.
 
 ## 7. Briefs for the deep parts
 Give each subagent its brief in full, with these filled in: the worktree, the sha, the project's `## Facts`, its settled points and open points (numbers and one line each). Add to both:

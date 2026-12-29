@@ -44,7 +44,7 @@ def main():
     if let_go or os.path.isdir(url.removeprefix("file://")):
         return 0
     if why := refusal([line for line in sys.stdin.read().splitlines() if line.strip()]):
-        print(f"BLOCKED by the autopilot's pre-push check: {why}.", file=sys.stderr)
+        print(f"BLOCKED by the RS Autopilot's pre-push check: {why}.", file=sys.stderr)
         return 1
     return 0
 

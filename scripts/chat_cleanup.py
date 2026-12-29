@@ -132,7 +132,7 @@ def why_kept(chat, now, in_use, pins):
     if chat.name in pins:
         return "it is pinned"
     if chat.name in in_use:
-        return "an autopilot item that is not finished names it"
+        return "an RS Autopilot item that is not finished names it"
     if why := next((why for c in checkouts if (why := unsaved(c, chat))), ""):
         return why
     return "" if ended else f"{CUT_OFF} {chat}"
@@ -158,7 +158,7 @@ def clean(folder, dry_run=False):
     problems = result["problems"]
     in_use, claude = autopilot_text(folder), shutil.which("claude")
     if in_use is None:
-        problems["state"] = "no old chat was removed: the autopilot's state.json could not be read"
+        problems["state"] = "no old chat was removed: the RS Autopilot's state.json could not be read"
     elif not claude:
         problems["path"] = "no old chat was removed: `claude` is not on PATH"
     else:

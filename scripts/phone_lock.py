@@ -139,7 +139,7 @@ def main(argv):
         return 0
     if not session or not pid.isdigit():
         print("No chat to name as the holder: CLAUDE_CODE_SESSION_ID and CLAUDE_PID are not set. Run this from a Claude Code "
-              "chat (2.1.214 or later) or an autopilot Vibe run. In a Vibe chat or a terminal, use the project's phone script: it takes the lock itself.",
+              "chat (2.1.214 or later) or an RS Autopilot Vibe run. In a Vibe chat or a terminal, use the project's phone script: it takes the lock itself.",
               file=sys.stderr)
         return 1
     if args.command == "release":

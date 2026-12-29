@@ -1,6 +1,6 @@
 # The empty queue (part of /rs:autopilot, step 7)
 
-Part of `commands/autopilot.md`: read that command first, `{RS}` and `autopilot.py` mean what it says there. Step 7 there says when the queue is empty and what comes before these (plan changes, the Done bug rows, the bug check). At an empty queue, go through these in order. For a maintenance pass I ask for, do only the Maintenance bullet, for Seen nearby items I ask for only the Seen nearby bullet, and for a `Health …` answer only the bullet **Health check, its `ANSWER` line**.
+Part of `commands/autopilot.md`: read that command first, `{RS}` and `autopilot.py` mean what it says there. Step 7 there says when the queue is empty and what comes before these (plan changes, the feature lists, the bug check). At an empty queue, go through these in order. For a maintenance pass I ask for, do only the Maintenance bullet, for Seen nearby items I ask for only the Seen nearby bullet, and for a `Health …` answer only the bullet **Health check, its `ANSWER` line**.
 
 Seen nearby items, a maintenance pass and a monthly health check also go over by themselves, with `--self-queued`, so they wait at the account's usage stop. Not under "Nothing new". When Seen nearby or the maintenance pass went over, stop there.
 

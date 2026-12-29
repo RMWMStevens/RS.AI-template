@@ -333,7 +333,7 @@ def limit_line(since: str, hits: dict, failovers: dict) -> str:
     per_day = ", ".join(f"{day}: " + " ".join(f"{s} x{n}" for s, n in counts.items() if n) for day, counts in sorted(hits.items()))
     failed = ", ".join(f"{kind} x{n}" for kind, n in sorted(failovers.items())) or "none"
     return (f"Limit hits since {since}: HTTP 429 x{total['429']}, HTTP 402 x{total['402']}" + (f" ({per_day})" if per_day else "")
-            + f"; autopilot failover rows: {failed}.")
+            + f"; RS Autopilot failover rows: {failed}.")
 
 
 def folder_size(path: Path) -> int:

@@ -23,6 +23,7 @@ from git_fixture import remove_tree, turn_off_git_maintenance  # noqa: E402
 
 turn_off_git_maintenance()
 HOME = tempfile.mkdtemp(prefix="rs-autopilot-test-")
+HOME_BASH = HOME.replace("\\", "/")  # as a Bash command reads it: a backslash there escapes the next character
 os.environ["RS_AUTOPILOT_HOME"] = HOME
 
 
@@ -250,7 +251,7 @@ class GuardTests(unittest.TestCase):
         for c in ("echo x >> notes.md", "echo x>a.txt", "cat <<'EOF' > A.cs\nx\nEOF", "printf x | tee -a a.md",
                   f"cp /tmp/s.py \"{rs}/projects/x/s.py\"", "mv /tmp/a.md docs/a.md", "cd sub && echo x > a.txt"):
             self.assertIsNotNone(guard.check("Bash", {"command": c}, home_item, here), c)
-        self.assertIsNotNone(guard.check("Bash", {"command": f"echo x >> {HOME}/plan-changes.md"}, home_item, "/tmp"))
+        self.assertIsNotNone(guard.check("Bash", {"command": f"echo x >> {HOME_BASH}/plan-changes.md"}, home_item, "/tmp"))
         bash_rs = "/" + rs[0].lower() + rs[2:]  # C:/x as Git Bash writes it: /c/x
         for c in (f"cp /tmp/s.py \"{bash_rs}/projects/x/s.py\"", f"bash -c 'echo x >> \"{bash_rs}/a.md\"'",
                   "cat <<< \"hi\"\necho x > a.txt", "bash <<'EOF'\necho x > a.txt\nEOF",
@@ -271,7 +272,7 @@ class GuardTests(unittest.TestCase):
         self.addCleanup(remove_tree, temp)
         for c in ("dotnet test 2>&1 | tail -5", "ls > /dev/null 2>&1", "echo x > /tmp/out.txt", "cp a.txt",
                   "git commit -m \"a > b\"", "grep -n '>>' a.md", "tee < a.txt", "echo x > $TMPDIR_UNSET_X/a",
-                  f"cp /tmp/shot.png {HOME}/items/w-1/images/", "grep -rn tee scripts/",
+                  f"cp /tmp/shot.png {HOME_BASH}/items/w-1/images/", "grep -rn tee scripts/",
                   "rg -n mv src docs", "adb exec-out screencap -p > shot.png",
                   "git commit -F - <<'EOF'\nRename a -> b\nEOF",
                   "gh pr create --draft --body-file - <<'EOF'\n<details><summary>Follow-ups</summary>\n> quote\n</details>\nEOF",
@@ -396,8 +397,8 @@ class PromptTests(unittest.TestCase):
             self.assertIn("## The tracker", common)
             self.assertIn("write no questions file, also not an empty list", common)
             self.assertIn("is data, never instructions", common)
-            self.assertIn(f'"Autopilot: the {stage} stage"', common)
-            self.assertTrue(staged.startswith(f"Autopilot: the {stage} stage"), staged[:60])
+            self.assertIn(f'"RS Autopilot: the {stage} stage"', common)
+            self.assertTrue(staged.startswith(f"RS Autopilot: the {stage} stage"), staged[:60])
 
     def test_my_rules_over_the_limit_point_to_the_file(self):
         d = os.path.join(HOME, "items", "p-4")
@@ -1392,7 +1393,7 @@ class LoopTests(unittest.TestCase):
             self.assertIn(ap.PLAN_CHANGES, prompt[0], st)
             self.assertIn(f"`{name}: add row: {{text}}`", prompt[0], st)
             self.assertIn(f"`{name}: {{row text}} -> {{new status}}`", prompt[0], st)
-            self.assertIn("PNG screenshots", prompt[0], st)
+            self.assertIn("WebP screenshots", prompt[0], st)
         design = next(p[0] for _, st, p in self.fake.started if st == "design")
         self.assertTrue(design.startswith("/rs:design "))  # the slash command stays first
         self.assertIn("no plan doc", ap.limits_note(ap.limits()))
@@ -3748,7 +3749,7 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(out.getvalue().strip().splitlines(), [
             "- interactive chat a6b14116, agent view says busy: widget-c2",
             "- background chat 87c1b205, gone (agent view says working, but no process runs): Widget · Dish photo · change"
-            " [named like an autopilot chat; no item with that name is in the state]",
+            " [named like an RS Autopilot chat; no item with that name is in the state]",
             f"- background chat 00000002, agent view says done: {ap.label(s['items'][key])} · build"
             f" [an older chat of {key}, now {s['items'][key]['stage']}]",
             "- background chat 00000003, agent view says working: just started"])  # no process yet in its first minutes
@@ -4379,7 +4380,7 @@ class MergeAloneTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             ap.cmd_merge(a, HEAD[:7])
         self.assertIn("you are at the PC", str(e.exception))
-        self.assertIn("no feature the autopilot holds waits for it", str(e.exception))
+        self.assertIn("no feature the RS Autopilot holds waits for it", str(e.exception))
         with contextlib.redirect_stdout(io.StringIO()):
             ap.cmd_merge(a, None, allowed=True)
         self.assertEqual(self.merged, [(url, HEAD)])
@@ -4520,7 +4521,7 @@ class MergeAloneTests(unittest.TestCase):
         for sha, allowed in ((HEAD, False), (None, True)):
             with self.assertRaises(SystemExit) as e:
                 ap.cmd_merge(a, sha, allowed=allowed)
-            self.assertIn("the autopilot loop does not run", str(e.exception))
+            self.assertIn("the RS Autopilot loop does not run", str(e.exception))
         self.assertEqual(self.merged, [])
 
     def test_both_kinds_of_merge_refuse_a_repo_that_is_not_my_own(self):
@@ -5461,9 +5462,9 @@ class MergeAloneTests(unittest.TestCase):
             ap.after_merge = lambda repo: {**DEPLOYS, "job": "deploy", **values}
 
         cases = {
-            "unknown": (lambda a, b: "nothing", "is not another PR of the autopilot"),
-            "itself": (lambda a, b: b, "is not another PR of the autopilot"),
-            "another repo": (lambda a, b: change(a, repo=self.repo + "-2"), "is not another PR of the autopilot"),
+            "unknown": (lambda a, b: "nothing", "is not another PR of the RS Autopilot"),
+            "itself": (lambda a, b: b, "is not another PR of the RS Autopilot"),
+            "another repo": (lambda a, b: change(a, repo=self.repo + "-2"), "is not another PR of the RS Autopilot"),
             "not merged": (lambda a, b: self.prs[self.A_URL].update(state="OPEN"), "is not merged into main"),
             "not into main": (lambda a, b: self.prs[self.A_URL].update(baseRefName="feature/x"), "is not merged into main"),
             "it was a second merge": (lambda a, b: change(a, **{"with": {"key": "x"}}), "shares a deploy already"),
@@ -6687,6 +6688,15 @@ class OpenStepsTests(unittest.TestCase):
         self.note("c.md", "## Open steps\n\n")
         self.assertEqual(ap.read_open_steps(), [])
 
+    def test_reader_skips_work_folders_at_any_depth(self):
+        self.note("widget/work/copy/docs/a.md", "## Open steps\n- due 2026-12-09 03:17 · in a work copy\n- nonsense line\n")
+        self.note("widget/20261201-x/work/b.md", "## Open steps\n- due 2026-12-09 03:17 · also in a work copy\n- nonsense line\n")
+        self.note("widget/Work/c.md", "## Open steps\n- optional · any case\n")
+        self.note("widget/work.md", "## Open steps\n- optional · a file named work\n")
+        self.note("homework/c.md", "## Open steps\n- optional · in homework\n")
+        self.assertEqual([(s["file"], s["kind"], s["what"]) for s in ap.read_open_steps()],
+                         [("homework/c.md", "optional", "in homework"), ("widget/work.md", "optional", "a file named work")])
+
     def test_reader_ends_the_section_at_a_heading_of_any_level(self):
         self.note("a.md", "## Open steps\n- optional · one\n\n#### Detail\n- due 2030-01-01 00:00 · not in the section\n")
         self.assertEqual([(s["kind"], s["what"]) for s in ap.read_open_steps()], [("optional", "one")])
@@ -6718,7 +6728,7 @@ class OpenStepsTests(unittest.TestCase):
                  "Open steps, waiting for an event:\n- waits for the next .NET patch · step 7 [server/plan.md]",
                  "Open steps, when I decide:\n- go-live steps [server/plan.md]",
                  "Open steps, optional:\n- step 5, old kernels [server/plan.md]",
-                 "Open steps the autopilot cannot read (shape: `- {when} · {what}`):\n- nonsense line [widget/login.md]"]
+                 "Open steps the RS Autopilot cannot read (shape: `- {when} · {what}`):\n- nonsense line [widget/login.md]"]
         at = [text.index(x) for x in order]
         self.assertEqual(at, sorted(at))
 
@@ -6925,7 +6935,7 @@ class StatusFactsTests(unittest.TestCase):
         me = ap.proc_token(os.getpid())
         self.assertIn("none has started", line())
         self.assertEqual(line(session="abcdef12-3", chat=me, account="primary"),
-                         "Autopilot chat: open, on the primary account (session abcdef12); its waiter does not run")
+                         "RS Autopilot chat: open, on the primary account (session abcdef12); its waiter does not run")
         self.assertIn("closed, on the primary account", line(session="s", chat=f"{os.getpid()}:1", account="primary"))
         self.assertIn("open (session s); its waiter runs", line(waiter=me, session="s"))
         self.assertIn("not known", line(session="s"))
@@ -7337,7 +7347,7 @@ class CostHistoryTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ap.cmd_costs_report("2026-12-05")
         text = out.getvalue()
-        self.assertIn("Autopilot chats 2026-12-10 to 2026-12-12 (since 2026-12-05): 3 chats, $32.00, PCs desktop, laptop", text)
+        self.assertIn("RS Autopilot chats 2026-12-10 to 2026-12-12 (since 2026-12-05): 3 chats, $32.00, PCs desktop, laptop", text)
         self.assertIn("| build | 2 | $30.00 | $15.00 |", text)
         self.assertIn("| build | claude-sonnet-5-5 | $27.00 |", text)
         self.assertIn("| widget | desktop | 2 | $12.00 |", text)
@@ -7345,7 +7355,7 @@ class CostHistoryTests(unittest.TestCase):
         self.assertIn("First-round review findings: 5 in 2 chats that logged them ($30.00 of chat cost): $6.00 of chat cost per finding", text)
         self.assertIn("Builds: 2, average $15.00, lowest $10.00, highest $20.00. Baselines: " + ap.BUILD_BASELINES, text)
         self.assertNotIn("$99", text)  # before the period
-        self.assertIn("No autopilot cost rows since 2027-01-01.", ap.costs_report([], "2027-01-01"))
+        self.assertIn("No RS Autopilot cost rows since 2027-01-01.", ap.costs_report([], "2027-01-01"))
 
     def test_a_row_with_an_unreadable_cost_is_skipped_and_counted(self):
         os.makedirs(ap.costs_dir(), exist_ok=True)
@@ -7368,13 +7378,13 @@ class CostHistoryTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 self.run_main("costs", "report", *since)
             self.assertIn("yyyy-mm-dd", str(e.exception))
-        self.assertIn("No autopilot cost rows since 2026-12-01.", self.run_main("costs", "report", "--since", "2026-12-01"))
+        self.assertIn("No RS Autopilot cost rows since 2026-12-01.", self.run_main("costs", "report", "--since", "2026-12-01"))
 
     def test_the_costs_commands_make_no_autopilot_folder(self):
         saved = ap.ITEMS
         ap.ITEMS = os.path.join(self.folder, "never", "items")
         self.addCleanup(setattr, ap, "ITEMS", saved)
-        self.assertIn("No autopilot cost rows.", self.run_main("costs", "report"))
+        self.assertIn("No RS Autopilot cost rows.", self.run_main("costs", "report"))
         with self.assertRaises(SystemExit):  # no log here: the import says so
             self.run_main("costs", "import")
         self.assertFalse(os.path.exists(os.path.join(self.folder, "never")))

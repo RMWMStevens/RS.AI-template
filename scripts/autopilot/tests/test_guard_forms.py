@@ -185,6 +185,14 @@ class GuardFormTests(unittest.TestCase):
                     "python -c \"import json; print(json.load(open('web/package.json')))\"", "python -c \"exec('print(1)')\"")] +
                    ['cd "$X" && python -c "import json, os; print(1)"'])
 
+    def test_a_script_loaded_from_a_folder_with_a_tilde_in_its_name_is_read(self):
+        folder = f"{self.top}/short~name"
+        os.makedirs(folder)
+        Path(folder, "push.py").write_text("import os\nos.system('git push origin main')\n", encoding="utf-8")
+        Path(folder, "ok.py").write_text("print(1)\n", encoding="utf-8")
+        self.forms([f"python -c \"import sys; sys.path.insert(0, '{folder}'); import push\""],
+                   [f"python -c \"import sys; sys.path.insert(0, '{folder}'); import ok\""])
+
     def test_a_test_file_that_is_named_is_read(self):
         folder = f"{self.top}/suite"
         os.makedirs(f"{folder}/tests")

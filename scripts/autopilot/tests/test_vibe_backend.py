@@ -695,6 +695,23 @@ class VibeBackendTests(unittest.TestCase):
         item = self.drive(self.start())
         self.assertEqual((item["stage"], item.get("held"), item["vibe"]["round"]), ("ready", None, 1))
 
+    def test_a_fix_run_whose_finding_lives_outside_the_repo_goes_on_without_a_commit(self):
+        """A screens reason in the item's screens.json is fixed outside the repo: the run commits nothing and holds nothing."""
+        self.plan(self.build_step(), {}, {})
+        screens = str(Path(self.dir) / "screens.json").replace("\\", "/")
+        self.report(f"# Review of feature at abc\n## Findings\n### 1. 🟡 · Screens · `{screens}:1` · introduced: yes\nThe reason is not true → correct it.\n")
+        item = self.drive(self.start())
+        self.assertEqual((item["stage"], item.get("held"), item["vibe"]["round"]), ("ready", None, 1))
+
+    def test_a_code_finding_at_an_absolute_path_inside_the_worktree_still_holds_without_a_commit(self):
+        """An absolute path inside the worktree is a code finding: a run that commits nothing still holds."""
+        self.plan(self.build_step(), {}, {})
+        state = self.start()
+        tree = state["items"][self.key]["vibe"]["worktree"].replace("\\", "/")
+        self.report(f"# Review of feature at abc\n## Findings\n### 1. 🔴 · Reliability · `{tree}/a.txt:1` · introduced: yes\nIt can fail → catch it.\n")
+        item = self.drive(state)
+        self.assertIn("committed nothing twice", item["held"])
+
     PR_BODY = "# Review of feature at abc\n## Findings\n### 1. 🟡 · PR text · `pr-body.md:23` · introduced: yes\nWrong word.\n"
 
     def published_after_one_fix_run(self, item, round_number, runs):
@@ -795,6 +812,48 @@ class VibeBackendTests(unittest.TestCase):
         self.assertIn("Progress and Decisions", fix)
         session = lambda i: self.spawned[i]["args"][self.spawned[i]["args"].index("--session-id") + 1]
         self.assertNotEqual(session(0), session(2), "a fix run is a fresh session")
+
+    def fix_prompt_of(self, report):
+        """The fix prompt of a report, parsed as the loop parses it, for an item whose worktree is the test clone."""
+        v = {"worktree": str(self.clone), "branch": "held-fix", "base": "main", "round": 2}
+        item = {"key": self.key, "title": self.title, "repo": self.repo, "note": str(self.note), "vibe": v}
+        return ap.fix_prompt(item, v, ap.load_module("vibe_run", ap.VIBE_RUN).findings(report))
+
+    def test_a_fix_prompt_whose_findings_all_live_outside_the_repo_drops_the_commit_order(self):
+        """No in-repo finding: the run commits nothing, so neither the FIX template nor the shared rules order a commit
+        (an empty commit would launch a review round over an empty diff). The rest of the rules stays."""
+        outside = str(Path(self.dir) / "screens.json").replace("\\", "/")
+        report = (f"# Review of feature at abc\n## Findings\n"
+                  f"### 1. 🟡 · Screens · `{outside}:1` · introduced: yes\nThe reason is not true → correct it.\n"
+                  "### 2. 🟡 · PR text · `pr-body.md:23` · introduced: yes\nWrong word.\n")
+        prompt = self.fix_prompt_of(report)
+        self.assertIn("No code finding to fix.", prompt)
+        self.assertIn("Findings outside the repo:", prompt)
+        self.assertIn("PR text findings:", prompt)
+        self.assertNotIn("commit each fix", prompt)
+        self.assertNotIn("Commit there with", prompt)
+        self.assertIn("Never push", prompt)
+
+    def test_fix_prompt_splits_code_outside_and_pr_text_findings_under_their_own_headers(self):
+        """One finding of each kind: each lands under its own header, and the outside one is not under 'Findings to fix:'."""
+        outside = str(Path(self.dir) / "screens.json").replace("\\", "/")
+        report = ("# Review of feature at abc\n## Findings\n"
+                  "### 1. 🔴 · Reliability · `a.txt:1` · introduced: yes\nIt can fail → catch it.\n"
+                  f"### 2. 🟡 · Screens · `{outside}:1` · introduced: yes\nThe reason is not true → correct it.\n"
+                  "### 3. 🟡 · PR text · `pr-body.md:23` · introduced: yes\nWrong word.\n")
+        prompt = self.fix_prompt_of(report)
+        code = prompt.split("Findings to fix:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("`a.txt`", code)
+        self.assertNotIn("screens.json", code)
+        self.assertNotIn("pr-body.md", code)
+        outside_block = prompt.split("Findings outside the repo:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("screens.json", outside_block)
+        self.assertNotIn("a.txt", outside_block)
+        text_block = prompt.split("PR text findings:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("pr-body.md", text_block)
+        self.assertIn("Wrong word", text_block)
+        self.assertIn("commit each fix", prompt)  # an in-repo finding: the run commits
+        self.assertIn("Commit there with", prompt)  # and the shared rules order the commit too
 
     def test_three_rounds_at_most_and_the_last_fix_is_not_reviewed_again(self):
         other = "# Review of feature at abc\n## Findings\n### 1. 🔴 · simplicity · `b.txt:1` · introduced: yes\nToo much.\n"
@@ -1083,7 +1142,7 @@ class VibeBackendTests(unittest.TestCase):
                 self.assertEqual(self.kinds(state), ["FAILOVER"])
                 self.assertIn(f"({kind}:", state["inbox"][0]["text"])
                 self.assertEqual(state["vibe"][self.repo]["failovers"], 1)
-                self.assertIn("autopilot: Vibe failed at build", self.note.read_text(encoding="utf-8"))
+                self.assertIn("RS Autopilot: Vibe failed at build", self.note.read_text(encoding="utf-8"))
 
     def test_a_step_at_its_price_limit_is_held_and_an_answer_lets_the_same_run_go_on(self):
         self.plan({"mode": "price"}, self.build_step())

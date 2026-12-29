@@ -4,12 +4,12 @@ description: One maintenance pass over the PRs merged to main since the last one
 
 # /rs:maintain
 
-The per-PR reviews are capped (`commands/review.md` → Rounds), so late findings reach `main`. This pass looks at `main` itself, as it is now, in groups of related PRs, one reviewer per group, to keep each run small. It works in any repo, with or without the autopilot. In an autopilot build chat it runs as written: the stage rules (`scripts/autopilot/rules/unattended.md` → How you ask) put each question in `questions.json` instead of `AskUserQuestion`.
+The per-PR reviews are capped (`commands/review.md` → Rounds), so late findings reach `main`. This pass looks at `main` itself, as it is now, in groups of related PRs, one reviewer per group, to keep each run small. It works in any repo, with or without the RS Autopilot. In an autopilot build chat it runs as written: the stage rules (`scripts/autopilot/rules/unattended.md` → How you ask) put each question in `questions.json` instead of `AskUserQuestion`.
 
 ## 1. Find the repo, the notes and the tracker
 - **The repo:** the current folder's git repo. `git fetch origin`; the pass reads `origin/main`, whatever branch the checkout is on.
 - **The notes:** `notes/` in the repo, or the repo's folder in RS.AI's `projects/` (its README links the repo with a `Lokale map:` line).
-- **The tracker:** the project's README says where its bugs and changes are listed (a doc, an issue list, a file). Read that part as it says.
+- **The tracker:** the project's README says where its backlog and feature statuses are listed (a doc, an issue list, a file); bug rows go to the project's open-bugs file, not the tracker (step 6). Read that part as it says.
 - Keep the pass's own note: the one handed over, else `{notes folder}/{yyyyMMdd}-maintenance.md` with `## Progress` and `## Decisions` (`rules/way-of-working.md` → Notes).
 
 ## 2. Find the PRs to look at
@@ -24,7 +24,7 @@ gh pr list --state merged --base main --limit 200 --json number,title,mergedAt,m
 Why: the per-PR reviews leave Seen nearby items that nobody fixes, and they pile up. A repo with a folder in RS.AI's `projects/` keeps them in the file there whose name ends `-seen-nearby.md` (`commands/review.md` → Rounds; `commands/autopilot.md` → step 1). A repo with no such file: skip this step. Each line is `small` or `major` and counts as a finding of this pass, whatever PR it came from.
 - Take the lines out of the file at once: copy them into a file in the pass note's own folder (`rules/way-of-working.md` → Notes: the note itself stays at or under 15,000 bytes; in the repo's `projects/` folder it syncs, so a cancelled pass loses nothing), link it from the note, then delete the lines from the Seen nearby file, so the autopilot's own Seen nearby hand-over (`scripts/autopilot/chat/empty-queue.md`) cannot hand the same item over while the pass runs. Edit the file in RS.AI's main checkout, on `main` (`rules/core.md` → Git), never in the pass's worktree.
 - Check each item against `origin/main`. One that is fixed already, or no longer true, is dropped: say so in that file, with the reason.
-- Small items are fixed in step 5, major ones asked in step 6. A major item that gets `Design it first` goes to the tracker (step 6), and its line stays out of the file.
+- Small items are fixed in step 5, major ones asked in step 6. A major item that gets `Design it first` goes to the open-bugs file (step 6), and its line stays out of the file.
 - Put a line back, with its reason added, only when a person must do the item (a login on a server) or its files are in flight in another chat. List each one in the PR text, or in the report when no PR opens.
 
 ## 3. Group them
@@ -47,7 +47,7 @@ When every group is done, fix all small findings of the whole pass together, the
 ## 6. Ask about the major findings
 Ask one question per major finding (a major Seen nearby item too), all of them in one round after the small fixes are committed: in an autopilot build chat all in one `questions.json` (no limit on how many), at the keyboard as `me/personality.md` → Talking says. A second round only for what the answers raise. Say the finding, its location and effect, and what the fix would change. Options, your recommendation first and marked `(Recommended)`:
 - `Fix it in this PR`: fix it on the same branch (make the worktree first when step 5 made none) and say so in the PR text.
-- `Design it first`: add it to the tracker as a row with status Open in its bugs and changes list (as the project's README says, not in the list of features to build). When this chat's prompt says the account writes no plan changes directly, append the line `{project}: add row: Bugs and changes: {text}` to the file the prompt names instead, with the project name the prompt gives. Also add the row to the project's open-bugs file (`commands/autopilot.md` → step 1, The small files), when the repo has a folder in RS.AI's `projects/`. In a repo with no such list: a new note `{notes folder}/{yyyyMMdd}-{slug}.md` with the finding under `## My note`. Say where it went.
+- `Design it first`: add the row to the project's open-bugs file (`commands/autopilot.md` → step 1, The small files), when the repo has a folder in RS.AI's `projects/`: a bug row goes to that file only, not to the tracker. In a repo with no such folder: a new note `{notes folder}/{yyyyMMdd}-{slug}.md` with the finding under `## My note`. Say where it went.
 
 With nothing left to fix in code, open no PR: write the marker into the note (step 7), remove the worktree and branch if there is one, and report that the pass found nothing to fix.
 

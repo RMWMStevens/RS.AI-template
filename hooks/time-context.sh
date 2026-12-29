@@ -23,7 +23,7 @@ if [[ $event == UserPromptSubmit ]]; then
     label='Message sent at local time'
     # A quote inside a JSON string is escaped, so this only matches the start of the prompt itself.
     if [[ $input == *'"prompt":"/rs:autopilot'* || $input == *'"prompt": "/rs:autopilot'* ]]; then
-        title=',"sessionTitle":"Autopilot"'
+        title=',"sessionTitle":"RS Autopilot"'
     fi
 fi
 

@@ -306,7 +306,7 @@ def load_template() -> dict:
 
 RS_HOOK_FILES = ("check-write-edit.py", "sync-rules.py", "time-context.sh",
                  "allow-shell-commands.py", "me-sync.py", "check-fork-size.py", "compaction.py",
-                 "check-work-artifacts.py", "bell.sh")
+                 "bell.sh")
 
 
 @functools.lru_cache(maxsize=None)

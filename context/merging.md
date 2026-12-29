@@ -7,7 +7,7 @@ Claude merges only in repos of the GitHub account in `settings/github-owner.txt`
 ## When Claude merges
 
 1. The `/rs:autopilot` chat merges under the merge rule and the RS.AI PR limits in `docs/autopilot.md`.
-2. Any chat the user works in (not an autopilot stage chat) may merge a PR it opened, with `gh pr merge --merge --match-head-commit {sha}` at the commit where its review finished, when all of this holds:
+2. Any chat the user works in (not an RS Autopilot stage chat) may merge a PR it opened, with `gh pr merge --merge --match-head-commit {sha}` at the commit where its review finished, when all of this holds:
    - every finding is fixed;
    - its checks pass (a repo without checks passes);
    - it holds no step only the user can do without which the live site or app does not run well (an optional step holds nothing);

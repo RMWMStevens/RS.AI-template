@@ -1,19 +1,27 @@
 """Runs hooks/bell.sh the way the settings start it (`. bell.sh`) and checks its output."""
 import json
 import os
-import shutil
 import subprocess
+import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from git_fixture import load  # noqa: E402
+
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bell.sh").replace("\\", "/")
+RS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# Git's own bash by its full path: a bare `bash` can be WSL's bash.exe, which Windows finds in System32 before PATH.
+BASH = load("phone_lock_for_bell_test", os.path.join(RS, "scripts", "phone_lock.py")).git_bash()
 
 
 def run_hook(stdin_text):
-    return subprocess.run(["bash", "-c", f'. "{HOOK}"'], input=stdin_text, capture_output=True,
+    return subprocess.run([BASH, "-c", f'. "{HOOK}"'], input=stdin_text, capture_output=True,
                           text=True, encoding="utf-8", timeout=30)
 
 
-@unittest.skipUnless(shutil.which("bash"), "needs bash")
+@unittest.skipUnless(BASH, "needs Git's bash")
 class BellTests(unittest.TestCase):
     def test_prints_the_bell_as_terminal_sequence_and_exits_0(self):
         result = run_hook(json.dumps({"hook_event_name": "Stop"}))

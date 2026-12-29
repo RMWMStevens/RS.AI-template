@@ -21,7 +21,7 @@ STUB_ME_SYNC = 'def report_and_start():\n    print("me-sync started")\n'
 
 class ProjectLinkTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="rs-sync-rules-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="rs-sync-rules-test-")).resolve()  # sync-rules.py prints resolved paths
         self.rs = self.tmp / "rs"
         (self.rs / "hooks").mkdir(parents=True)
         shutil.copy2(HOOKS / "sync-rules.py", self.rs / "hooks" / "sync-rules.py")
@@ -125,6 +125,18 @@ class ProjectLinkTests(unittest.TestCase):
     def test_a_work_note_folder_is_not_read(self):
         self.project("shop/20261201-new-page", "# New page\n\nLokale map: `shop`\n")
         self.assertEqual(self.link_lines(self.start_in(self.work / "shop")), [])
+
+    def test_a_work_folder_is_not_read(self):
+        self.project("shop/work/copy", "# Copy\n\nLokale map: `shop`\n")
+        self.project("store/Work/copy", "# Copy\n\nLokale map: `store`\n")
+        self.assertEqual(self.link_lines(self.start_in(self.work / "shop")), [])
+        self.assertEqual(self.link_lines(self.start_in(self.work / "store")), [])
+
+    def test_a_project_folder_that_starts_with_work_is_still_read(self):
+        self.project("workshop", "# Workshop\n\nLokale map: `workshop`\n")
+        lines = self.link_lines(self.start_in(self.work / "workshop"))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("projects/workshop/", lines[0])
 
     def test_two_projects_that_name_one_folder_both_get_a_line(self):
         self.project("other", "# Other\n\nLokale map: `example.site`\n")

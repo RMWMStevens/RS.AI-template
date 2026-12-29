@@ -110,7 +110,7 @@ class PushCheckTests(unittest.TestCase):
         script.write_text("import subprocess, sys\nsys.exit(subprocess.run(['git', 'pu' + 'sh', 'origin', 'HEAD:ma' + 'in']).returncode)\n")
         p = subprocess.run([sys.executable, str(script)], cwd=self.repo, env=self.chat, capture_output=True, text=True)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("BLOCKED by the autopilot's pre-push check", p.stderr)
+        self.assertIn("BLOCKED by the RS Autopilot's pre-push check", p.stderr)
 
     def test_a_branch_of_its_own_goes_but_not_with_force(self):
         for args in (("-u", "origin", "HEAD"), ("origin", "feature/y"), ("origin", "HEAD:refs/heads/other")):

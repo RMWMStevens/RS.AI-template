@@ -50,7 +50,7 @@ what you hand it. docs/autopilot.md in RS.AI says how it works.
         [--claude "<why>"]                  a text change that needs Claude
         [--important "<why>"]               merge or revert code, or you asked for Claude: Claude comes before Vibe
     python autopilot.py review --wait <folder>  wait on for a review that was still running (exit 3)
-    python autopilot.py auto-answers off|on   off: no build or change question gets its recommended option by itself at night
+    python autopilot.py auto-answers off|on   on: at night a build or change question gets its recommended option, for one night (off by default)
     python autopilot.py vibe-resume --repo <folder>   end the pause of Vibe in a repo after 3 failovers in a row
     python autopilot.py plan-changes take|done   the tracker lines of a chat with no plan doc: take them, then clear them
     python autopilot.py loop                the loop itself (add and start run it detached)
@@ -131,7 +131,7 @@ TEST_MEMORY = re.compile(r"^Test memory:[ \t]*(\d+(?:\.\d+)?)[ \t]*GB\b", re.MUL
 MEASURED = re.compile(r"^Test memory:.*\(measured (\d{4}-\d\d-\d\d)\)", re.MULTILINE | re.IGNORECASE)
 MEASURE_EVERY = timedelta(days=30)  # a measure runs the repo's checks once more, so not after every run
 # A build or change question at night (docs/autopilot.md → Questions and notes): from NIGHT_FROM to NIGHT_TO local time,
-# one that waited NIGHT_WAIT gets the option its chat marked RECOMMENDED (lower case here), unless AUTO_OFF exists
+# one that waited NIGHT_WAIT gets the option its chat marked RECOMMENDED (lower case here), only while AUTO_ON holds
 NIGHT_FROM, NIGHT_TO = 23, 9
 NIGHT_WAIT = timedelta(minutes=15)
 RECOMMENDED = "(recommended)"
@@ -227,7 +227,7 @@ ACCOUNTS = (PRIMARY,)
 LAUNCHER = {PRIMARY: "claude"}  # the command that opens a chat of the account
 # Vibe's folder: a PC without it builds on Claude
 VIBE_HOME = os.path.expanduser(os.environ.get("VIBE_HOME") or os.path.join("~", ".vibe"))
-AUTO_OFF = os.path.join(HOME, "auto-answers-off.flag")  # `auto-answers off`: every question waits for you
+AUTO_ON = os.path.join(HOME, "auto-answers-on.flag")  # `auto-answers on`: auto answers until 09:00 local on the date in the file; off by default
 PROGRESS_EVERY = timedelta(hours=1)  # the Progress page is built at most this often
 PROBE_EVERY = timedelta(minutes=30)  # with no reset time known: how often one limited chat is resumed to try
 FILES = ("questions.json", "answers.md", "notes.md", "result.json", "blocked.md")
@@ -570,7 +570,7 @@ def write_on(key):
     p, off = item_file(key, "autopilot.on"), item_file(key, "autopilot.off")
     if not os.path.exists(p) and os.path.exists(off):
         os.replace(off, p)
-    write(p, "The autopilot works this feature (RS.AI docs/autopilot.md).\n")
+    write(p, "The RS Autopilot works this feature (RS.AI docs/autopilot.md).\n")
 
 
 def release_on(key):
@@ -878,8 +878,7 @@ def claude_bg(item, stage, args):
     acct = account_of(item) if args[:1] == ["--resume"] else stage_account(item, stage)
     model, effort = stage_model(acct, stage)
     since = time.time() * 1000 - 5000
-    # A chat of an account with no plan doc starts without MCP servers (`--strict-mcp-config`). No chat makes artifacts or
-    # docs on claude.ai: hooks/check-work-artifacts.py blocks that on every account.
+    # A chat of an account with no plan doc starts without MCP servers (`--strict-mcp-config`).
     mcp = [] if limits(acct)["planDoc"] else ["--strict-mcp-config"]
     # --disallowedTools takes a list: another option must follow it, never the prompt
     code, out, err = run_claude(["claude", "--bg", "--disallowedTools", *DROPPED_TOOLS, *mcp,
@@ -1036,7 +1035,7 @@ def project_of(key, links=None):
     """(project, feature) of an item key. A repo with a folder in RS.AI's projects/ names both: the longest slugged
     `Lokale map:` folder that starts the key, then `-`. Any other key is a work repo's: its row holds `work` and a short
     hash of the key, so its chats still group and none of its words reach the file, unless the work repo's folder
-    name starts like one of mine. `links`: `project_links()`, which reads every README: the import reads it once."""
+    name starts like one of mine. `links`: `project_links()`, which reads the READMEs outside `work` folders: the import reads it once."""
     best = None
     for folder, paths in (project_links() if links is None else links).items():
         prefix = slug(folder, 20) + "-"
@@ -1123,7 +1122,7 @@ def cmd_costs_import():
         sys.exit(NO_PC.format(inbox=INBOX))
     history = DISK.read(LOG)
     if history is None:
-        sys.exit(f"No {LOG}: this PC has no autopilot history to import.")
+        sys.exit(f"No {LOG}: this PC has no RS Autopilot history to import.")
     rows, links = {}, project_links()
     for line in history.splitlines():
         row = cost_row(line, pc, links)
@@ -1165,11 +1164,11 @@ def costs_report(rows, since=None):
     """The cost of the autopilot's chats in the rows, as a short text: per stage, stage and model, project and PC, the
     top 5 features, usd per first-round review finding and the builds beside the baselines."""
     if not rows:
-        return "No autopilot cost rows" + (f" since {since}" if since else "") + "."
+        return "No RS Autopilot cost rows" + (f" since {since}" if since else "") + "."
     money = lambda v: f"${v:,.2f}"
     total = sum(r["usd"] for r in rows)
     times = sorted(r["time"] for r in rows)
-    out = [f"Autopilot chats {times[0][:10]} to {times[-1][:10]}" + (f" (since {since})" if since else "")
+    out = [f"RS Autopilot chats {times[0][:10]} to {times[-1][:10]}" + (f" (since {since})" if since else "")
            + f": {len(rows)} chats, {money(total)}, PCs {', '.join(sorted({r['pc'] for r in rows}))}", ""]
     def group(*names):
         """The chats and usd per value of the named columns, the dearest first."""
@@ -1395,11 +1394,12 @@ def parse_step(line, file):
 
 def read_open_steps():
     """Every open step in the `## Open steps` sections of the `*.md` files under the notes in RS.AI's projects/, in
-    file order. A line of a section that fits no shape comes back as `unreadable`, and so does a note that is not UTF-8;
-    a note it cannot open is skipped for this read."""
+    file order. A folder named `work` (any case) is not read: it holds scratch copies of the tree, not notes. A line of
+    a section that fits no shape comes back as `unreadable`, and so does a note that is not UTF-8; a note it cannot
+    open is skipped for this read."""
     steps = []
     for dirpath, dirs, files in os.walk(NOTES):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if d.lower() != "work")
         for name in sorted(files):
             if not name.endswith(".md"):
                 continue
@@ -1744,7 +1744,7 @@ NO_PLAN_DOC = ("\n\nThis account writes no plan changes directly: where the rule
                "`{project}: add row: {{text}}`, with Edit (Write when the file is missing); the /rs:autopilot chat applies them. The tracker itself "
                "(the Markdown plan in `projects/`) is read like on any account. No chat creates artifacts or living docs "
                "(the hook blocks that on every account). Save a mockup as HTML, with the script that renders it, in the note's own folder "
-               "(`{{yyyyMMdd}}-{{slug}}/` next to the note), and up to 4 PNG screenshots of it in the `images/` folder next to "
+               "(`{{yyyyMMdd}}-{{slug}}/` next to the note), and up to 4 WebP screenshots of it in the `images/` folder next to "
                "`questions.json`. A question about it names the HTML file, never an artifact.")
 
 
@@ -1875,7 +1875,7 @@ def check_cwd(state, item):
     if c.get("cwd") and os.path.normcase(os.path.normpath(c["cwd"])) != os.path.normcase(os.path.normpath(item["repo"])):
         report(state, f"cwd:{item['key']}:{c.get('id')}", "NOTE",
                f"{label(item)}: the {c.get('stage')} chat {c.get('id')} runs in {c['cwd']}, not in {item['repo']}: Claude "
-               f"Code did not take `worktree.bgIsolation` none from the autopilot's settings, so its files may land in "
+               f"Code did not take `worktree.bgIsolation` none from the RS Autopilot's settings, so its files may land in "
                f"a worktree the next stage does not see", item["key"])
 
 
@@ -1926,7 +1926,7 @@ def stop_item(state, item, reason):
         stop_chat(item, item["chat"])
     report(state, f"stop:{item['key']}:{len(item['history'])}", "STOPPED",
            f"{item['key']} ({label(item)}) stopped: {reason}"
-           + (f". It goes on by itself once {pr} merges, while the autopilot runs" if pr else ""), item["key"])
+           + (f". It goes on by itself once {pr} merges, while the RS Autopilot runs" if pr else ""), item["key"])
 
 
 def waits_for(item):
@@ -2158,7 +2158,7 @@ def check_pr(state, item):
         item["stage"] = "closed"
         item.setdefault("history", []).append(f"{now_iso()} closed {item['pr']}")
         report(state, f"closed:{item['key']}:{item['pr']}", "NOTE",
-               f"{item['key']} ({label(item)}): {item['pr']} was closed without a merge; the autopilot lets go of it",
+               f"{item['key']} ({label(item)}): {item['pr']} was closed without a merge; the RS Autopilot lets go of it",
                item["key"])
     else:
         item["base"] = pr.get("baseRefName")  # GitHub moves a stacked PR to main when its base branch is deleted
@@ -2223,7 +2223,7 @@ def check_waiting(state, item):
         return
     if item.get("waitsFix"):  # a hand-over now would start without the reverted PR, and drop `waitsFix` (`entry_of`)
         item["reason"] = (f"{url} merged; it still waits for the fix {item['waitsFix']}, and goes on by itself once the "
-                          f"fix's PR merges, while the autopilot runs")
+                          f"fix's PR merges, while the RS Autopilot runs")
         item.pop("prChecked")
         log(f"{item['key']}: {url} merged; it still waits for the fix {item['waitsFix']}")
         check_fix_wait(state, item)  # not on the next tick: with the fix merged and no other work, the loop ends first
@@ -2726,12 +2726,12 @@ def merge_check(state, item, pr, allowed=False, said_yes=False):
     if not allowed and not away():
         why.append("you are at the PC")
     if not allowed and not dependents(state, item, pr):
-        why.append("no feature the autopilot holds waits for it")
+        why.append("no feature the RS Autopilot holds waits for it")
     # Only an open PR whose chat is done is `ready`: a change in line or at work takes the feature out of that stage
     if item.get("stage") != "ready" or pr.get("state") != "OPEN" or pr.get("baseRefName") != "main":
-        why.append("it is not an open PR of the autopilot on main with no chat at work")
+        why.append("it is not an open PR of the RS Autopilot on main with no chat at work")
     if pr_origin(pr) == "outside":
-        why.append("it is from a fork or by another account: the autopilot never merges it, also not after your yes")
+        why.append("it is from a fork or by another account: the RS Autopilot never merges it, also not after your yes")
     if item.get("waitsFix"):
         why.append(f"it was built on a PR that was reverted, and waits for the fix {item['waitsFix']}")
     proof = review_proof(item, pr.get("headRefOid") or "", said_yes)
@@ -2762,7 +2762,7 @@ def section_note(state, item, section):
     if section and section["problem"]:
         report(state, f"section:{os.path.normcase(item['repo'])}:{section['problem']}", "NOTE",
                f"{os.path.basename(os.path.normpath(item['repo']))}: the `## After a merge` section in {section['file']} "
-               f"cannot be used, so the autopilot neither merges alone nor watches a deploy there: {section['problem']}")
+               f"cannot be used, so the RS Autopilot neither merges alone nor watches a deploy there: {section['problem']}")
 
 
 def offer_merge(state, item, pr):
@@ -2877,7 +2877,7 @@ def pair_check(state, item, other_key):
     other = state["items"].get(other_key)
     if not other or other is item or not other.get("pr") \
             or os.path.normcase(other["repo"]) != os.path.normcase(item["repo"]):
-        return f"{other_key} is not another PR of the autopilot in this repo", None
+        return f"{other_key} is not another PR of the RS Autopilot in this repo", None
     if other.get("with") or any(same_pr((i.get("with") or {}).get("pr"), other["pr"]) for i in state["items"].values()):
         return f"{other_key} shares a deploy already", None
     section = after_merge(item["repo"])
@@ -3158,7 +3158,7 @@ def check_fix_wait(state, item):
 def park(state, item, url, fix_key):
     """Stops the feature until its fix merged. Its reason does not start with `Waits for`: the PR it names merged."""
     stop_item(state, item, f"it was built on {url}, which was reverted; it waits for the fix {fix_key}, and goes on by "
-                           f"itself once the fix's PR merges, while the autopilot runs")
+                           f"itself once the fix's PR merges, while the RS Autopilot runs")
     item["waitsFix"] = fix_key
 
 
@@ -3174,7 +3174,7 @@ def park_dependents(state, url, fix_key):
     for i in list(state["items"].values()):
         if same_pr(waits_for(i), url):  # stopped, and not handed over yet: it would start on a main without the PR
             i.update({"waitsFix": fix_key, "reason": f"it waited for {url}, which merged and was reverted; it waits "
-                      f"for the fix {fix_key}, and goes on by itself once the fix's PR merges, while the autopilot runs"})
+                      f"for the fix {fix_key}, and goes on by itself once the fix's PR merges, while the RS Autopilot runs"})
             log(f"{i['key']}: waits for the fix {fix_key} of {url}")
             continue
         if not same_pr(i.get("after"), url) or i.get("waitsFix") or i["stage"] not in ACTIVE + OPEN_PR:
@@ -3214,7 +3214,7 @@ def hand_over_fix(state, item, why, revert_url):
         after = (item.get("broken") or {}).get("after")
         merged_before = (f"Merged before it under the same watch: {', '.join(after)}; the cause may be in one of "
                          "those. " if after else "")
-        brief = (f"The live site broke after the merge of {item['pr']} ({sha7}): {why}. The autopilot reverted it with "
+        brief = (f"The live site broke after the merge of {item['pr']} ({sha7}): {why}. The RS Autopilot reverted it with "
                  f"{revert_url}. Its note: {(item.get('note') or 'none').replace(chr(92), '/')}. {merged_before}"
                  "Find and fix the cause, then bring the feature back. "
                  "A database migration in it has run live already: bring it back unchanged, with the same name, never "
@@ -3357,7 +3357,7 @@ def check_chat(state, item, chats, first):
     acct = account_of(item)
     ls = limit_state(state, acct)  # a usage limit holds the account of the chat that hit it
     if ls.get("limitHit") and after(facts.get("releaseAt"), ls["limitHit"]):
-        limit_over(state, f"Claude Code released the usage limit in {label(item)}: the autopilot starts chats again", acct)
+        limit_over(state, f"Claude Code released the usage limit in {label(item)}: the RS Autopilot starts chats again", acct)
     # A limit marker since the chat's last start or resume, with nothing after the turn that hit it
     marker = bool(facts.get("limit")) and after(facts.get("limitAt"), since) and not facts.get("afterLimit")
     if marker and st != "working" and "permission" not in waiting:
@@ -3382,7 +3382,7 @@ def check_chat(state, item, chats, first):
             item.pop("limited")  # it works again, or it was resumed after the limit
         elif not marker and after(facts.get("assistantAt"), since):
             item.pop("limited")  # the chat resumed to try works again: the limit is over
-            limit_over(state, f"the usage limit is over: {label(item)} works again, so the autopilot starts chats again", acct)
+            limit_over(state, f"the usage limit is over: {label(item)} works again, so the RS Autopilot starts chats again", acct)
         else:
             return  # the chat resumed to try has not answered yet
     if a and not c.get("sessionId") and a.get("sessionId"):
@@ -3498,7 +3498,7 @@ def limit_hit(state, item, text, reset, until, acct=None):
            f"chat works again (`start --go` ends the pause at once)")
     # The same key as a pre-check's limit pause, so a design that ends now adds no second line; end_limit clears it
     report(state, f"pause:{scope_of(acct)}:limit", "PAUSED", f"{label(item)}: the {item['chat']['stage']} chat hit "
-           f"the usage limit, so the autopilot starts no new chat{f' of the {acct} account' if acct != PRIMARY else ''} {how}.")
+           f"the usage limit, so the RS Autopilot starts no new chat{f' of the {acct} account' if acct != PRIMARY else ''} {how}.")
 
 
 def limit_check(state):
@@ -3510,7 +3510,7 @@ def limit_check(state):
         if not ls.get("limitHit"):
             continue
         if not pause_on(state, acct):
-            limit_over(state, "the usage limit has reset: the autopilot starts chats again", acct)
+            limit_over(state, "the usage limit has reset: the RS Autopilot starts chats again", acct)
             continue
         if ls.get("limitUntil") or utcnow() - parse_utc(ls.get("limitProbeAt") or ls["limitHit"]) < PROBE_EVERY:
             continue  # a known reset time, or the last try is less than PROBE_EVERY ago
@@ -3604,9 +3604,11 @@ AGAIN_MARK = ("Mark each of your findings that is the same problem as an earlier
               "` · again: yes` at the end of its heading.")
 REPORT_HEAD = re.compile(r"^#[ \t]+Review of", re.MULTILINE)
 FIX = ("Autopilot, {title} (fix): fix the findings of review round {n} on branch `{branch}` in `{worktree}`. First read the "
-       "note `{note}`: its Progress and Decisions. Then fix, {tests} and commit each fix "
-       "(`git commit`; no push, no `gh`).\n\n{what}\n\nWhen you are done, add one line to the note's review line: the round, the "
+       "note `{note}`: its Progress and Decisions. Then fix, {tests}{commit}.\n\n{what}\n\nWhen you are done, add one line to the note's review line: the round, the "
        "findings fixed, and each dropped finding with its reason in a few words.")
+# The commit order of a fix run, only when one of its findings has its fix in the repo: a run whose findings all live
+# outside the repo commits nothing, and an empty commit would launch a review round over an empty diff
+COMMIT_ORDER = " and commit each fix (`git commit`; no push, no `gh`)"
 FIX_TESTS = "run only the tests of the code your fixes touch until they pass (the loop runs the repo's full checks after the last round)"
 LAST_FIX_TESTS = "run the repo's checks until they pass"
 CHECKS_FIX = ("Autopilot, {title} (fix): the repo's checks fail after the {phase} run on branch `{branch}` in `{worktree}`. "
@@ -4013,9 +4015,11 @@ def vibe_facts(text, item, v):
     return text
 
 
-def vibe_run_rules(item, v):
-    """What changes for a Vibe run that builds or fixes, and how it keeps its calls few."""
-    return f"{vibe_facts(read(VIBE_RULES), item, v)}\n\n{read(VIBE_CALLS)}"
+def vibe_run_rules(item, v, commit=True):
+    """What changes for a Vibe run that builds or fixes, and how it keeps its calls few. `commit` is False for a fix run
+    whose findings all live outside the repo: it commits nothing, so the commit order of vibe-build.md goes."""
+    order = " Commit there with `git commit`." if commit else ""
+    return f"{vibe_facts(read(VIBE_RULES), item, v).replace('{commit}', order)}\n\n{read(VIBE_CALLS)}"
 
 
 def vibe_build_prompt(item, v, stage):
@@ -4076,6 +4080,21 @@ def docs_finding(f):
     return bool(DOCS_SECTION.search(f["section"].strip())) or docs_file(f["file"])
 
 
+def outside_repo_finding(f, item):
+    """A finding whose fix lives outside the repo: a file in a folder a Vibe run may write outside the worktree
+    (`vibe_write_folders`: the item's folder with `screens.json` and `pr-body.md`, the project's notes folder,
+    the note's folder). Its fix run commits nothing, so it may not hold the feature. A finding at any other file is a
+    code finding, also at an absolute path inside the worktree or in an instruction file outside it."""
+    where = f["file"].strip()
+    if not os.path.isabs(where):
+        return False
+    where = os.path.normcase(os.path.abspath(where))
+    tree = os.path.normcase(os.path.abspath(item["vibe"]["worktree"]))
+    if where.startswith(tree + os.sep):
+        return False
+    return any(where.startswith(os.path.normcase(os.path.abspath(d)) + os.sep) for d in vibe_write_folders(item))
+
+
 def docs_only(worktree, since, head):
     """True when every file changed from `since` to `head` is a doc. A renamed file counts under both its names."""
     code, out, err = git(worktree, "diff", "--name-only", "--no-renames", "-z", since, head)
@@ -4107,14 +4126,19 @@ def add_seen(item, v, extra):
 
 
 def fix_prompt(item, v, rep):
-    """The handover of a fix run: the findings the branch introduced, the PR text findings, and the Seen nearby lines."""
+    """The handover of a fix run: the findings the branch introduced, with those whose fix lives outside the repo in
+    their own block, the PR text findings, and the Seen nearby lines."""
     fs = rep["findings"]
-    code = [f for f in fs if f["introduced"] and not is_pr_text(f)]
+    in_repo = [f for f in fs if f["introduced"] and not is_pr_text(f) and not outside_repo_finding(f, item)]
+    outside = [f for f in fs if f["introduced"] and not is_pr_text(f) and outside_repo_finding(f, item)]
     text = [f for f in fs if f["introduced"] and is_pr_text(f)]
 
     def lines(items):
         return "\n".join(f"{f['n']}. {f['sev']} {f['section']} `{f['file']}`: {f['text']}" for f in items)
-    what = f"Findings to fix:\n{lines(code)}" if code else "No code finding to fix."
+    what = f"Findings to fix:\n{lines(in_repo)}" if in_repo else "No code finding to fix."
+    if outside:
+        what += ("\n\nFindings outside the repo: change the file each names in place; the loop reads them from there, "
+                 f"no commit needed:\n{lines(outside)}")
     if text:
         what += (f"\n\nPR text findings: change `{item_file(item['key'], 'pr-body.md')}` (the loop updates the PR from it):\n"
                  f"{lines(text)}")
@@ -4125,7 +4149,7 @@ def fix_prompt(item, v, rep):
                f"{{item}} · {{small|major}}`, skipping an item whose file:line and text the file holds" if where else
                "add one line each to the note under `## Seen nearby`")
         what += "\n\nSeen nearby (the branch did not introduce these: do not fix them; " + how + "):\n" + "\n".join(f"- {e}" for e in extra)
-    return fix_text(item, v, what)
+    return fix_text(item, v, what, commit=bool(in_repo))
 
 
 def screens_prompt(item, v, why):
@@ -4135,12 +4159,14 @@ def screens_prompt(item, v, why):
     return f"{text}\n\n{vibe_run_rules(item, v)}"
 
 
-def fix_text(item, v, what):
+def fix_text(item, v, what, commit=True):
+    """The FIX prompt around `what`. `commit` is False when no finding's fix lives in the repo: the run commits nothing,
+    so the commit order goes."""
     if (screens().load(os.path.dirname(item_file(item["key"], "x"))) or {}).get("screens"):
         what += SCREENS_AGAIN.format(rules=screens().RULES)
     return FIX.format(title=item["title"], n=v["round"], branch=v["branch"], worktree=v["worktree"].replace("\\", "/"),
-                      note=(item.get("note") or "").replace("\\", "/"), what=what,
-                      tests=LAST_FIX_TESTS if v.get("fixChecks") else FIX_TESTS) + "\n\n" + vibe_run_rules(item, v)
+                      note=(item.get("note") or "").replace("\\", "/"), what=what, commit=COMMIT_ORDER if commit else "",
+                      tests=LAST_FIX_TESTS if v.get("fixChecks") else FIX_TESTS) + "\n\n" + vibe_run_rules(item, v, commit)
 
 
 def review_brief(item, v, n, head, since=None, previous=None, body=None):
@@ -4170,15 +4196,16 @@ def screens_brief(item):
     item_dir = os.path.dirname(item_file(item["key"], "x"))
     data = screens().load(item_dir) or {}
     pairs = [s for s in data.get("screens") or [] if isinstance(s, dict)]
+    screens_json = os.path.join(item_dir, "screens.json").replace("\\", "/")  # the reviewer locates a reason finding here
     if not pairs:
         reason = str(data.get("noChange") or "").strip()
-        return (f"\n\nScreens: the builder says nobody sees a difference: \"{reason}\". Check that against the diff."
+        return (f"\n\nScreens: the builder says nobody sees a difference: \"{reason}\" (its reason is in `{screens_json}`). Check that against the diff."
                 if reason else "")
 
     def shown(path):
         return screens().resolved(item_dir, path).replace("\\", "/")
 
-    return ("\n\nScreens: compare each pair, one pair at a time.\n"
+    return (f"\n\nScreens: compare each pair, one pair at a time (verdicts and reasons in `{screens_json}`).\n"
             + "\n".join(f"- {s.get('name')}: mockup `{shown(s.get('mockup'))}`, built `{shown(s.get('built'))}`; the "
                         f"builder's verdict: {s.get('verdict')}; differences: {s.get('differences') or 'none'}"
                         + (f"; identical: {s['identical']}" if s.get("identical") else "")
@@ -4478,7 +4505,7 @@ def pr_body_file(item):
     p = item_file(item["key"], "pr-body.md")
     if not read(p).strip():
         log(f"{item['key']}: Vibe wrote no pr-body.md: the PR gets a plain text")
-        write(p, f"{item['title']}\n\nBuilt by the autopilot's Vibe backend. The note holds the details: `{(item.get('note') or '').replace(chr(92), '/')}`.\n")
+        write(p, f"{item['title']}\n\nBuilt by the RS Autopilot's Vibe backend. The note holds the details: `{(item.get('note') or '').replace(chr(92), '/')}`.\n")
     return p
 
 
@@ -4643,8 +4670,9 @@ def vibe_reviewed(state, item, text):
     v["lastFix"] = (not code or n >= VIBE_ROUNDS and not still
                     or n == 2 and not any(not docs_finding(f) and serious_finding(f) for f in introduced))
     v["fixChecks"] = v["lastFix"] and bool(code)
-    # vibe_fixed: a code finding needs a commit after this head. A docs or comment finding may be dropped: it never holds a PR
-    v["fixFrom"] = v["reviewed"] if any(not docs_finding(f) for f in code) else None
+    # vibe_fixed: a code finding needs a commit after this head. A docs or comment finding may be dropped: it never holds a PR,
+    # and neither may one whose fix lives outside the repo: its fix run commits nothing
+    v["fixFrom"] = v["reviewed"] if any(not docs_finding(f) and not outside_repo_finding(f, item) for f in code) else None
     # Not `fixFrom`: an answer of mine clears that one, also when the round had a code finding
     v["textOnly"] = all(docs_finding(f) for f in introduced)
     v.pop("fixAgain", None)
@@ -4798,7 +4826,7 @@ def note_line(item, text):
     if not os.path.isfile(p) or not in_notes(p):
         return
     # Only a progress line: when the note is not UTF-8, the step that writes it goes on, and the note stays as it is
-    if not add_line(p, "Progress", f"- {datetime.now():%Y-%m-%d %H:%M} autopilot: {text}"):
+    if not add_line(p, "Progress", f"- {datetime.now():%Y-%m-%d %H:%M} RS Autopilot: {text}"):
         log(f"{item['key']}: {p} is not UTF-8, so it did not get this line: {text}")
 
 
@@ -5246,7 +5274,7 @@ def feature_wait(state, name, waiting):
     found = [i for i in every if i["key"] == name] or [i for i in every if i["title"].casefold() == name.casefold()]
     found = [i for i in found if i["repo"] == waiting["repo"]] or found
     if not found:
-        return False, f"the autopilot knows no feature `{name}`: write its PR's URL"
+        return False, f"the RS Autopilot knows no feature `{name}`: write its PR's URL"
     if all("stage" in i and landed(state, i) for i in found):
         return True, None
     if any((i.get("revert") or {}).get("sha") and not landed(state, i) for i in found):
@@ -5695,7 +5723,7 @@ def tick(state, first, progress):
         state["agentsFails"] = state.get("agentsFails", 0) + (0 if _tick["early"] else 1)  # three normal ticks
         if state["agentsFails"] >= 3:
             report(state, "agents:down", "NOTE", f"`claude agents --json` failed {state['agentsFails']} times in a row, so "
-                   f"the autopilot cannot see its chats and waits. See {LOG}")
+                   f"the RS Autopilot cannot see its chats and waits. See {LOG}")
         return
     if state.pop("agentsFails", 0):
         unreport(state, "agents:down")
@@ -6016,9 +6044,9 @@ def need_tools():
     for tool, how in (("claude", "the Claude Code CLI"), ("gh", "the GitHub CLI (winget install --id GitHub.cli)"),
                       ("git", "Git")):
         if not shutil.which(tool):
-            sys.exit(f"The autopilot needs {how} on PATH. Install it, open a new terminal or chat, and hand it over again.")
+            sys.exit(f"The RS Autopilot needs {how} on PATH. Install it, open a new terminal or chat, and hand it over again.")
     if os.name == "nt" and not shutil.which("claude.exe"):  # Windows starts `claude` as claude.exe, wherever it is on PATH
-        sys.exit(f"The autopilot needs the native claude.exe, but PATH has only {shutil.which('claude')}. Windows cannot "
+        sys.exit(f"The RS Autopilot needs the native claude.exe, but PATH has only {shutil.which('claude')}. Windows cannot "
                  f"start that file directly, and through cmd.exe it would change the quotes in the prompt. Install the "
                  f"native Claude Code (it puts claude.exe in ~/.local/bin), then hand it over again.")
 
@@ -6079,7 +6107,7 @@ def cmd_add(repo, title, brief=None, note=None, start_from=None, request=None, p
     pr = pr or (old.get("pr") if old.get("stage") in ACTIVE + OPEN_PR else None)  # a merged or closed PR is over
     if request:
         if not pr:
-            sys.exit(f"{key} has no PR the autopilot knows: give it with --pr <url>")
+            sys.exit(f"{key} has no PR the RS Autopilot knows: give it with --pr <url>")
         try:
             info = gh_pr(pr, "url,state,isDraft,author,isCrossRepository")
             # As `prs` marks it. A repo that is not yours may belong to an organisation, so only a fork is outside there
@@ -6090,7 +6118,7 @@ def cmd_add(repo, title, brief=None, note=None, start_from=None, request=None, p
             sys.exit(f"{pr} is not open: hand the feature over without --change to work it again")
         if outside:  # its change chat would run an outsider's code and read their text on this PC
             sys.exit(f"Refused: {pr} is from outside (a fork, or another account than yours or Dependabot's), and the "
-                     "autopilot never works on such a PR. To use its idea, hand it over as a feature of its own, without "
+                     "RS Autopilot never works on such a PR. To use its idea, hand it over as a feature of its own, without "
                      "--change and --pr.")
         if not info.get("isDraft"):  # a change request means the PR is not ready; the change chat publishes it again
             try:
@@ -6218,11 +6246,22 @@ def night_choices(questions):
     return picks
 
 
+def auto_answers_until():
+    """The local time the night auto answers end (09:00 on the date in the flag), or None: off is the default and
+    `auto-answers on` holds for one night. A missing or unreadable flag means off; an expired flag stays on disk,
+    the date check alone turns the answers off."""
+    try:
+        end = datetime.fromisoformat(f"{read(AUTO_ON).strip()}T{NIGHT_TO:02}:00").astimezone()
+    except ValueError:  # no flag, or an unreadable one
+        return None
+    return end if utcnow() < end else None
+
+
 def answer_at_night(state, item):
     """From NIGHT_FROM to NIGHT_TO: a build or change question that has waited NIGHT_WAIT gets its recommended options,
-    unless one of your answers is on its way (`answers.md` is there) or `auto-answers off` is set. A design question
-    always waits."""
-    if os.path.exists(AUTO_OFF):
+    only while `auto-answers on` holds for this night (off by default), and unless one of your answers is on its way
+    (`answers.md` is there). A design question always waits."""
+    if auto_answers_until() is None:
         return
     key, c, now = item["key"], item.get("chat") or {}, utcnow()
     if (NIGHT_TO <= now.astimezone().hour < NIGHT_FROM or c.get("stage") not in ("build", "change") or not item.get("asking")
@@ -6235,7 +6274,7 @@ def answer_at_night(state, item):
     if not picks:
         return
     text = "\n".join(f"- {header}: {choice}" for header, choice, _ in picks) + (
-        "\n\nThe user is asleep: the autopilot picked each recommended option by its night rule. Record them as the "
+        "\n\nThe user is asleep: the RS Autopilot picked each recommended option by its night rule. Record them as the "
         "autopilot's choice, not the user's.")
     if problem := deliver_answers(state, item, text):
         item["nightFailed"] = item["asking"]
@@ -6249,17 +6288,24 @@ def answer_at_night(state, item):
 
 
 def cmd_auto_answers(what):
-    """`auto-answers off|on`: whether a build or change question at night gets its recommended option by itself."""
+    """`auto-answers off|on`: whether a build or change question at night gets its recommended option by itself. Off by
+    default; `on` holds for that night only and ends by itself at 09:00 local the next morning."""
     if what not in ("off", "on"):
         sys.exit("auto-answers takes: off | on")
-    if what == "off":
-        write(AUTO_OFF, now_iso())
-    elif os.path.exists(AUTO_OFF):
-        os.remove(AUTO_OFF)
+    if what == "on":
+        now = utcnow().astimezone()
+        day = now.date() if now.hour < NIGHT_TO else now.date() + timedelta(days=1)
+        write(AUTO_ON, f"{day:%Y-%m-%d}\n")
+        end = datetime(day.year, day.month, day.day, NIGHT_TO).astimezone()  # from day, not read back from the flag: a re-read returns None once the end has passed
+    elif os.path.exists(AUTO_ON):
+        os.remove(AUTO_ON)
     log(f"auto answers {what}, by hand")
-    print(f"Auto answers are {what}: " + ("every question waits for you." if what == "off" else
-          f"from {NIGHT_FROM}:00 to {NIGHT_TO:02}:00 a build or change question that waited "
-          f"{int(NIGHT_WAIT.total_seconds() // 60)} minutes gets its recommended option."))
+    if what == "on":
+        print(f"Auto answers are on until {when(end)} local: from {NIGHT_FROM}:00 to {NIGHT_TO:02}:00 "
+              f"a build or change question that waited {int(NIGHT_WAIT.total_seconds() // 60)} minutes gets its "
+              f"recommended option.")
+    else:
+        print("Auto answers are off: every question waits for you.")
 
 
 def log_decisions(item, picks):
@@ -6268,7 +6314,7 @@ def log_decisions(item, picks):
     path = os.path.join(NOTES, "claude-improvement", f"{now:%Y%m%d}-decisions-while-auto.md")
     try:
         if not os.path.exists(path):
-            write(path, f"# Decisions taken by the autopilot at night ({now:%Y-%m-%d})\n\n## Decisions\n")
+            write(path, f"# Decisions taken by the RS Autopilot at night ({now:%Y-%m-%d})\n\n## Decisions\n")
         for header, choice, question in picks:
             line = f"- {now:%H:%M} · {label(item)} · {header}: {choice}. Asked: {question}"
             if not add_line(path, "Decisions", short(line, 250)):
@@ -6297,10 +6343,10 @@ def cmd_answer(key):
             if not waits or any(h not in asks and f"- {h}:" in text for h in night["headers"]):  # they answer the night's
                 late = item_file(key, "answers.late.md")
                 os.replace(answers, late)  # else they would pass for the answers to a later question
-                sys.exit(f"{key}: nothing sent: at {hm(night['at'])} the autopilot answered these questions itself "
+                sys.exit(f"{key}: nothing sent: at {hm(night['at'])} the RS Autopilot answered these questions itself "
                          f"({night['choices']}). Your answers are in {late}.")
         if not waits:
-            sys.exit(f"{key} has no chat of the autopilot that waits")
+            sys.exit(f"{key} has no chat of the RS Autopilot that waits")
         if problem := deliver_answers(state, item, text):
             save(state)
             sys.exit(f"{key}: {problem}. The answers stay in {answers}: run `answer {key}` again.")
@@ -6352,13 +6398,13 @@ def autopilot_chat_line():
     """Whether the /rs:autopilot chat is open, for `status`: ListAgents shows no chats of the other account."""
     w = waiter_record()
     if not w:
-        return "Autopilot chat: none has started a waiter on this PC"
+        return "RS Autopilot chat: none has started a waiter on this PC"
     waiting = pid_alive(read(WAITER).strip())
     if w.get("chat"):
         is_open = "open" if pid_alive(w["chat"]) else "closed"
     else:  # a record from before the chat's process was kept
         is_open = "open" if waiting else "not known whether it is open"
-    return (f"Autopilot chat: {is_open}" + (f", on the {w['account']} account" if w.get("account") else "")
+    return (f"RS Autopilot chat: {is_open}" + (f", on the {w['account']} account" if w.get("account") else "")
             + f" (session {str(w.get('session') or '?')[:8]}); its waiter {'runs' if waiting else 'does not run'}")
 
 
@@ -6375,7 +6421,7 @@ def cmd_wait(take_over=False):
                  "7200000, never inside another command or with `&`.")
     me = proc_token(os.getpid())
     if pid_alive(read(WAITER).strip()) and not take_over:
-        print("A waiter already waits for the autopilot. Do not re-arm.")
+        print("A waiter already waits for the RS Autopilot. Do not re-arm.")
         return
     session, before = os.environ.get("CLAUDE_CODE_SESSION_ID") or "", waiter_record()
     # The command as this chat read it: kept from the chat's first waiter, so a change while it runs is noticed. A record
@@ -6412,7 +6458,7 @@ def cmd_wait(take_over=False):
             if session and session == os.environ.get("CLAUDE_CODE_SESSION_ID"):  # this chat started a waiter again
                 print("RE-ARMED: this chat's newer waiter waits now. Do not re-arm.")
             else:
-                print(f"TAKEN OVER by {waiter_chat()}: that chat answers for the autopilot now. Do not re-arm.")
+                print(f"TAKEN OVER by {waiter_chat()}: that chat answers for the RS Autopilot now. Do not re-arm.")
             return
         try:
             with Locked():
@@ -6454,7 +6500,7 @@ def cmd_wait(take_over=False):
             print("LOOP STOPPED: the loop was stopped by hand; `start` starts it again. Do not re-arm.")
             return
         if not loop_alive(state):
-            print("LOOP DOWN: the autopilot loop does not run. Run `start`, then re-arm.")
+            print("LOOP DOWN: the RS Autopilot loop does not run. Run `start`, then re-arm.")
             return
         if keep:
             print("KEEP WARM: 55 minutes without a line, and work is queued or expected. Only start the next waiter.")
@@ -6489,7 +6535,7 @@ def cmd_merge(key, sha, allowed=False, said_yes=False, with_key=None):
         state = load()
         item = state["items"].get(key)
         if not item or not item.get("pr"):
-            sys.exit(f"{key} has no PR the autopilot knows")
+            sys.exit(f"{key} has no PR the RS Autopilot knows")
         try:
             pr = gh_pr(item["pr"], PR_STATE)
         except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as e:
@@ -6497,7 +6543,7 @@ def cmd_merge(key, sha, allowed=False, said_yes=False, with_key=None):
         head = pr.get("headRefOid") or ""
         why = merge_check(state, item, pr, allowed, said_yes)
         if not loop_alive(state):
-            why.append("the autopilot loop does not run, so nothing would read the merge or watch its deploy: run `start` first")
+            why.append("the RS Autopilot loop does not run, so nothing would read the merge or watch its deploy: run `start` first")
         if not allowed and (len(sha) < 7 or not head.lower().startswith(sha.lower())):
             why.append(f"its head is {head[:7] or 'unknown'}, not {sha[:7]}: a commit came after the MERGE line")
         pair = None
@@ -6560,7 +6606,7 @@ def cmd_unhold(key, run_url, why=None):
         item = state["items"].get(key)
         res = load_json(item_file(key, "result.json"), None) if item else None
         if not item or item.get("stage") != "ready" or not item.get("pr") or not isinstance(res, dict):
-            sys.exit(f"{key} has no finished PR the autopilot knows")
+            sys.exit(f"{key} has no finished PR the RS Autopilot knows")
         lines = res.get("watchOut")
         lines = [lines] if isinstance(lines, str) else list(lines or [])
         holds = [x for x in lines if holds_merge(x)]
@@ -6619,7 +6665,7 @@ def cmd_revert(key, why=None):
         state = load()
         item = state["items"].get(key)
         if not item or not item.get("pr") or not item.get("mergeCommit"):
-            sys.exit(f"{key} has no merged PR the autopilot knows")
+            sys.exit(f"{key} has no merged PR the RS Autopilot knows")
         rv = dict(item.get("revert") or {})
         why = why or (item.get("broken") or {}).get("what")
         if not why:
@@ -6681,7 +6727,7 @@ def cmd_drop(key):
                     c["stopped"] = now_iso()
                     vibe_record_cost(item) if vibe_item(item) else record_cost(item, c)
             elif item["stage"] in OPEN_PR or waits_for(item):
-                note = "the autopilot no longer reads its PR"
+                note = "the RS Autopilot no longer reads its PR"
             item["stage"], dropped = "dropped", True
             item.pop("limited", None)
             item.setdefault("history", []).append(f"{now_iso()} dropped by hand")
@@ -6831,8 +6877,9 @@ def cmd_status():
     else:
         print("Loop: not running, nothing handed over")
     print(autopilot_chat_line())
-    if os.path.exists(AUTO_OFF):
-        print("Auto answers: off, every question waits for you (`auto-answers on` turns them on)")
+    end = auto_answers_until()
+    if end is not None:
+        print(f"Auto answers: on until {when(end)} local (`auto-answers off` ends them at once)")
     print(usage_line(state))
     try:
         ram, commit = pc().memory()
@@ -6841,7 +6888,7 @@ def cmd_status():
     except OSError as e:
         print(f"Memory: could not be read ({e})")
     if n := not_lowered(state):
-        print(f"Priority: not below normal for {n} of the autopilot's chats and runs, which can slow this PC down. A chat "
+        print(f"Priority: not below normal for {n} of the RS Autopilot's chats and runs, which can slow this PC down. A chat "
               f"that could not be set is in {LOG}")
     account_status(state)
     for scope, p in (state.get("paused") or {}).items():
@@ -7046,7 +7093,7 @@ def print_open_steps(steps):
               ("Open steps, waiting for an event", [s for s in steps if s["kind"] == "waits"]),
               ("Open steps, when I decide", [s for s in steps if s["kind"] == "decide"]),
               ("Open steps, optional", [s for s in steps if s["kind"] == "optional"]),
-              ("Open steps the autopilot cannot read (shape: `- {when} · {what}`)", [s for s in steps if s["kind"] == "unreadable"]))
+              ("Open steps the RS Autopilot cannot read (shape: `- {when} · {what}`)", [s for s in steps if s["kind"] == "unreadable"]))
     for title, rows in groups:
         if not rows:
             continue
@@ -7082,7 +7129,7 @@ def cmd_prs(repo=None):
     items = [i for i in state["items"].values() if i.get("pr") and i["stage"] in OPEN_PR + ACTIVE]
     repos = [os.path.normpath(os.path.abspath(repo))] if repo else sorted({os.path.normpath(i["repo"]) for i in items})
     if not repos:
-        print("The autopilot has no open PR; give --repo <folder> for every open PR of a repo.")
+        print("The RS Autopilot has no open PR; give --repo <folder> for every open PR of a repo.")
         return
     by_url = {i["pr"]: i for i in items}
     for r in repos:
@@ -7148,7 +7195,7 @@ def other_line(r, by_label):
     if name.count(" · ") >= 2 and name.rpartition(" · ")[2] in STAGE_MODEL:
         item = by_label.get(name.rpartition(" · ")[0])
         mark = f" [an older chat of {item['key']}, now {item['stage']}]" if item \
-            else " [named like an autopilot chat; no item with that name is in the state]"
+            else " [named like an RS Autopilot chat; no item with that name is in the state]"
     acct = r.get("account") or PRIMARY
     on = f" on the {acct} account (`{launcher(acct)} attach {cid}`)" if acct != PRIMARY else ""
     return f"- {r.get('kind', 'chat')} chat {cid}{on}, {st}: {name}{mark}"
@@ -7402,7 +7449,7 @@ def cmd_review(branch, args):
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     if os.name != "nt":
-        sys.exit("The autopilot runs on Windows only (RS.AI docs/autopilot.md → Needs).")
+        sys.exit("The RS Autopilot runs on Windows only (RS.AI docs/autopilot.md → Needs).")
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:  # before any command runs: `stop --help` must not stop the loop
         print(__doc__)

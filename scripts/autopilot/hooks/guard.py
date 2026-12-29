@@ -53,7 +53,7 @@ OWN_FOLDERS = (os.path.join(RS_ROOT, "scripts", "autopilot"), os.path.join(RS_RO
 sys.path += [OWN_FOLDERS[1], os.path.join(OWN_FOLDERS[0], "git-hooks")]
 from item_hooks import ready  # noqa: E402
 from shell_reader import (BRACES, Bare, Command, Given, Word, after_setting, bare_command, handed_on,  # noqa: E402
-                          native_path, program, read_chains, rough_chains)
+                          native_path, program, read_chains, rough_chains, UNQUOTED)
 
 # subprocess, importlib and most patterns are loaded only where they are used: this runs before every shell call.
 
@@ -64,13 +64,13 @@ MAX_DEPTH = 5  # a shell in a shell in a shell …
 # --- what the reasons say -------------------------------------------------------------------------------------------
 
 ASK_IN_CHAT = ("my questions go to my /rs:autopilot chat, not to this one. Write them with the Write tool to {dir}/questions.json "
-               "(the questions array AskUserQuestion takes) and end the turn with one line; the autopilot brings the answers back")
+               "(the questions array AskUserQuestion takes) and end the turn with one line; the RS Autopilot brings the answers back")
 ASK_ONLY_RESEARCHES = "the ask stage only researches: no commit, push or PR. Put what you found in {dir}/answer.md"
 SCRIPT_WRITE = ("a file written by a script in the command or by `sed -i`: change files in the repo with Edit or Write, so the "
                 "guard hooks check them and the line endings stay. For output outside the repo, save the script with Write "
                 "and run that file")
 SHELL_COPY = ("a file written by a shell redirect, `tee`, `cp`, `mv` or a PowerShell write cmdlet: change files in the "
-              "repo, RS.AI or the autopilot's folder with Edit or Write, so the guard hooks check them")
+              "repo, RS.AI or the RS Autopilot's folder with Edit or Write, so the guard hooks check them")
 ADD_FILE_HINT = (". A font, sound or icon goes into your worktree with "
                  "`python \"{script}\" \"{dir}\" {{file}}... {{folder in your worktree}}`")
 SLEEP_WAIT = ("a wait in rounds of `sleep N; echo done`: each call after a sleep reads the whole chat again. Wait in one "
@@ -520,11 +520,19 @@ def code_file(name, folder, shell):
     return None
 
 
+def plain(live):
+    """A path out of a script's text as the program gets it: the characters that the shell's quotes hid back to plain
+    ones, so a folder with a `~` in its name (a short Windows name) is found on disk. A `~` that the quotes hid at the
+    start stays hidden, so full_path does not expand it to the home folder: the shell does not expand a quoted `~`."""
+    text = live.translate(UNQUOTED)
+    return live[:1] + text[1:] if live.startswith("\ue07e") else text
+
+
 def loaded_files(text, kind, here, shell):
     """The files that a script in the command runs as code, as far as it names them. None for one that runs a text it reads from
     a place the guard cannot find."""
     live = getattr(text, "live", text)
-    folders = [here, *(full_path(f, here) or UNKNOWN for f in re.findall(LOADS_FROM, live))]
+    folders = [here, *(full_path(plain(f), here) or UNKNOWN for f in re.findall(LOADS_FROM, live))]
     names = [n for n in re.findall(LOADS_A_FILE, live) if not n.endswith(".json")]
     modules = [n.strip() for found in re.findall(LOADS_A_MODULE, live) for n in found.split(",")] if kind == "python" else []
     found = [p for n in (*names, *(m.replace(".", "/") for m in modules)) for f in folders if (p := code_file(n, f, shell))]
@@ -1660,12 +1668,12 @@ def main():
         try:
             keep_hooks(data.get("tool_name"), data.get("tool_input") or {}, item_dir, data.get("cwd") or os.getcwd())
         except Exception as e:  # noqa: BLE001  nothing may block my own chat
-            print(f"The autopilot's guard could not update the git hooks of this chat: {e!r}", file=sys.stderr)
+            print(f"The RS Autopilot's guard could not update the git hooks of this chat: {e!r}", file=sys.stderr)
         return 0
     reason = check(data.get("tool_name") or "", data.get("tool_input") or {}, item_dir, data.get("cwd"), stage) if on else \
         NO_MARK.format(dir=item_dir.replace("\\", "/"))
     if reason:
-        print(f"BLOCKED by the autopilot guard (this chat works {key} unattended): {reason}.", file=sys.stderr)
+        print(f"BLOCKED by the RS Autopilot guard (this chat works {key} unattended): {reason}.", file=sys.stderr)
         return 2
     return 0
 
@@ -1675,7 +1683,7 @@ if __name__ == "__main__":
         sys.stderr.reconfigure(encoding="utf-8")
         code = main()
     except Exception as e:  # noqa: BLE001  only the autopilot's own chats run this guard: fail closed
-        print(f"BLOCKED by the autopilot guard: it failed ({e!r}), so this call did not run. Try it once more; when it "
+        print(f"BLOCKED by the RS Autopilot guard: it failed ({e!r}), so this call did not run. Try it once more; when it "
               "fails again, carry on without it or ask through questions.json.", file=sys.stderr)
         code = 2
     sys.exit(code)
