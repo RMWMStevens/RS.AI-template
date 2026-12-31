@@ -1,21 +1,23 @@
 """Run the hook tests, the scripts' tests (scripts/*/tests) and the add-ons' tests (addons/*/tests) in parallel, 8 runs at a time. This
-is the normal check, before you report a change ready.
+is the normal check, before you report a change ready. `--runs N` runs N at a time, for a PC with less memory.
 
 Each test file runs as one process, except the big ones in SPLIT, whose tests are dealt over several processes.
 That is safe because each run gets its own temp folders: test_me_sync.py also takes a free port per test,
 test_me_sync.py, test_vibe_run.py and test_vibe_backend.py copy their repos into a new temp folder in each setUp,
 and test_autopilot.py (which test_vibe_backend.py imports) makes a new RS_AUTOPILOT_HOME at import. Importing
 test_autopilot.py takes about 0.5 s and its tests are short, so they run in groups. The git-heavy files build their
-repos once per process and copy them for each test, so they run 5 tests per process: the whole run took 141 s, against
-150 s with 3 per process and 183 s with 1 per process (21 Dec 2026).
+repos once per process and copy them for each test, so they run 5 tests per process.
 
 The template's tests (scripts/template/tests) run only when a file under TEMPLATE differs from origin/main (committed,
 uncommitted or new), or git cannot say: they are slow and make git repos.
 
-Usage, from the RS.AI folder:  python hooks/tests/run_parallel.py
+Usage, from the RS.AI folder:  python hooks/tests/run_parallel.py [--runs N]
 Prints the output of each failed run. Exit 1 when any run failed. To debug one failure, run that file or test on
 its own from its folder, for example  python -m unittest test_autopilot.LoopTests.test_name
 """
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import argparse
 import os
 import subprocess
 import sys
@@ -87,14 +89,17 @@ def run(job):
                                text=True, encoding="utf-8", errors="replace")
 
 
-def main():
+def main(argv=()):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runs", type=int, default=8)
+    at_once = parser.parse_args(list(argv)).runs
     folders = FOLDERS
     template_tests = ROOT / "scripts" / "template" / "tests"
     if template_tests in folders and not template_changed():
         folders = [folder for folder in folders if folder != template_tests]
         print("template tests skipped: no file of the template differs from origin/main", flush=True)
     jobs = [job for folder in folders for job in runs_of(folder)]
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(at_once) as pool:
         failed = [(job, result) for job, result in pool.map(run, jobs) if result.returncode]
     sys.stdout.reconfigure(errors="replace")  # a redirected output is cp1252 on Windows: an odd character must not hide the report
     for (folder, names), result in failed:
@@ -104,4 +109,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

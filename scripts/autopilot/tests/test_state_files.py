@@ -1,5 +1,7 @@
 """Tests of the files the state is kept in (docs/autopilot.md → Files): state.json, finished.json and ticks.json. They
 use the real `ap.Disk`, in a temporary folder. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import builtins
 import contextlib
 import copy

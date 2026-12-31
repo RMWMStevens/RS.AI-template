@@ -79,7 +79,7 @@
 - No secrets on command lines: other software can read and log them. Pipe them:
 
 ```bash
-{ printf 'Authorization: Bearer '; gh auth token; } | curl -sS -H @- https://api.github.com/user
+{ printf 'Authorization: Bearer '; tool get-token; } | curl -sS -H @- https://api.github.com/user
 ```
 
 - Never use command substitution inside `-H`, or pass a `$TOKEN` variable as an argument.

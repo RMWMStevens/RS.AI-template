@@ -3,6 +3,8 @@
 Secret-shaped strings are built from pieces, so no scanner flags this file.
 """
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import subprocess
 import sys

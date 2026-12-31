@@ -1,4 +1,6 @@
 """Tests of add_file.py: run as the chats run it, on throwaway git repos, with a home folder of its own."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import glob
 import json
 import os

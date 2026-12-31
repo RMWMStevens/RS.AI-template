@@ -98,6 +98,11 @@ def memory():
     return info.PhysicalAvailable * info.PageSize, (info.CommitLimit - info.CommitTotal) * info.PageSize
 
 
+def temp_space():
+    """None: Windows keeps temp files on a disk with everything else, so there is no /tmp that fills by itself."""
+    return None
+
+
 def idle_seconds():
     """Seconds since the last keyboard or mouse input in this Windows session."""
     info = LastInputInfo(cbSize=ctypes.sizeof(LastInputInfo))
@@ -107,14 +112,19 @@ def idle_seconds():
     return ((now - info.dwTime) & 0xFFFFFFFF) / 1000  # both counters wrap after 49 days
 
 
-def full_screen():
-    """True while a full-screen program (a film, a game, a presentation) is in front."""
+def notification_state():
+    """Windows' QUERY_USER_NOTIFICATION_STATE, by its number."""
     state = ctypes.c_int()
     read = _dll("shell32", "SHQueryUserNotificationState", ctypes.c_long, ctypes.POINTER(ctypes.c_int))
     result = read(ctypes.byref(state))
     if result:
         raise ctypes.WinError(result)
-    return state.value in FULL_SCREEN
+    return state.value
+
+
+def full_screen():
+    """True while a full-screen program (a film, a game, a presentation) is in front."""
+    return notification_state() in FULL_SCREEN
 
 
 def _image_path(pid):

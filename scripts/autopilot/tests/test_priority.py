@@ -1,5 +1,7 @@
 """Tests of the priority of the autopilot's work (docs/autopilot.md → Priority): the loop, its chats and runs run below
 normal, `claude` starts normal, and `status` names what does not."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import os
@@ -16,7 +18,8 @@ from git_fixture import remove_tree
 
 ap = base.ap
 tearDownModule = base.tearDownModule
-pc = base.load("pc", os.path.join(base.KIT, "pc.py"))  # the real one, on processes this test starts itself
+pc = base.load("pc", ap.PC_FILE)  # the real one, on processes this test starts itself
+WINDOWS = unittest.skipUnless(os.name == "nt", "Linux sets no priority (test_linux.py)")
 BELOW, NORMAL = 0x4000, 0x20
 SHOW = ("import ctypes; k = ctypes.windll.kernel32; k.GetCurrentProcess.restype = ctypes.c_void_p; "
         "k.GetPriorityClass.argtypes = [ctypes.c_void_p]; print(k.GetPriorityClass(k.GetCurrentProcess()))")
@@ -52,6 +55,7 @@ class PriorityTests(unittest.TestCase):
         self.assertIn("loop: could not be set to below-normal priority: [Errno 5] Access is denied", self.logged)
         self.assertEqual(self.logged[-1], "loop: nothing left, the loop ends")
 
+    @WINDOWS
     def test_a_detached_process_and_its_child_run_below_normal(self):
         out = os.path.join(self.repo, "out")
         show = f"import subprocess, sys; {SHOW}; sys.stdout.flush(); subprocess.run([sys.executable, '-c', {SHOW!r}])"
@@ -62,6 +66,7 @@ class PriorityTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(ap.read(out).split(), [str(BELOW)] * 2)
 
+    @WINDOWS
     def test_a_claude_call_starts_at_normal_priority_from_a_loop_below_normal(self):
         flags = []
 
@@ -74,6 +79,7 @@ class PriorityTests(unittest.TestCase):
             ap.run(["git", "status"])
         self.assertEqual([f & NORMAL for f in flags], [NORMAL, 0])
 
+    @WINDOWS
     def test_the_real_calls_set_and_read_the_class_of_a_process(self):
         p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
                              creationflags=NORMAL)
@@ -91,7 +97,7 @@ class PriorityTests(unittest.TestCase):
         chat = {"id": "0a1b2c3d", "sessionId": "s-1", "cwd": self.repo}
         item = self.item(stage="build")
         with unittest.mock.patch.multiple(ap, claude_bg=lambda *a: {**chat, "osPid": 11}, write_item_json=lambda i: None,
-                                          builder_of=lambda *a: "claude", trust_clone=lambda *a: "", stage_prompt=lambda *a: "go",
+                                          builder_of=lambda *a: "claude", trust_clone=lambda *a: "", stage_prompt=lambda *a, **kw: "go",
                                           claude_build_cause=lambda *a: None, check_cwd=lambda *a: None):
             self.assertTrue(ap.start_stage(self.state(), item, "build"))
         with unittest.mock.patch.multiple(ap, claude_bg=lambda *a: {**chat, "osPid": 12}, write_item_json=lambda i: None):

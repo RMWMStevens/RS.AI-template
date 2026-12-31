@@ -143,7 +143,7 @@ def remove(claude, home, chat):
     env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
     if os.path.basename(home) != ".claude":
         env["CLAUDE_CONFIG_DIR"] = home
-    # At normal priority, as in autopilot.py's run_claude: a Claude daemon it starts also runs my own background chats
+    # At normal priority, as in autopilot_body.py's run_claude: a Claude daemon it starts also runs my own background chats
     code, out, err = run([claude, "rm", chat.name], RM_LIMIT, env=env,
                          flags=subprocess.NORMAL_PRIORITY_CLASS if os.name == "nt" else 0)
     if code == 0 and not chat.exists():

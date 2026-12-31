@@ -1,5 +1,7 @@
 """Tests for scripts/mine-vibe-chats.py: it keeps what a person typed in Vibe chats and how each chat ended."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import subprocess
@@ -149,6 +151,21 @@ class MineVibeChatsTest(unittest.TestCase):
         self.assertIn("design · claude-opus-5-5 · $1.50 · 1 resumes · 1 QUESTIONS · ended: STOPPED", out)
         self.assertNotIn("secret work reason", out)
         self.assertIn("2 RS Autopilot Vibe runs and 1 Claude stage chats", result.stderr)
+
+    def test_a_new_cost_line_keeps_its_findings_count(self):
+        """A cost line with the new columns: the findings come from the named group, not a fixed group number."""
+        self.chat()
+        key = "zz-made-up-key"
+        (self.home / ".rs-autopilot" / "items").mkdir(parents=True)
+        (self.home / ".rs-autopilot" / "autopilot.log").write_text("\n".join([
+            f"2025-01-15 11:00:00 {key}: started the build chat aaaa1111",
+            f"2025-01-15 11:20:00 {key}: chat aaaa1111 cost build $16.70 (claude-opus-5-5 $16.70 0.30M out), "
+            f"2.000000M in 1.000000M cached 0.300000M out 0.500000M cache 5m, 42.5 min, 5h 42%, week 18%, "
+            f"new text $10.50, re-read $0.20, output $6.00, 3 findings in its first review"]) + "\n", encoding="utf-8")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("3 first-round findings", result.stdout)
+        self.assertIn("first-round findings median 3", result.stdout)
 
     def test_a_checks_only_step_is_no_run_and_a_chat_without_an_end_is_still_open(self):
         self.chat()

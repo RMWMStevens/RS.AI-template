@@ -13,10 +13,13 @@ Under a run of the autopilot's Vibe backend or of `/rs:maintain`'s fix step (the
 scripts/vibe_run.py) it also denies `git push`, every `gh` call, the autopilot's `merge`, `revert` and `unhold`, and a write
 or edit outside the folders in `RS_VIBE_ALLOW`.
 
-This file maps the tool names to Claude's (`Write`, `Edit`, `Bash`, `PowerShell`) and runs the same group of checks as
+This file maps the tool names to Claude's (`Write`, `Edit`, `Bash`, `PowerShell`, `Read`, `Grep`) and runs the same group of checks as
 settings.json does, through `run_group` of hooks/check-write-edit.py. It always exits 0 with nothing or a JSON object. It fails
 closed: input it cannot read, a guarded call with no usable arguments, a check that crashes and a check that prints anything
-it does not map are denied. Tools no check covers (reads, searches, subagents, MCP tools) pass.
+it does not map are denied. Tools no check covers (web searches, subagents, MCP tools) pass.
+
+A shell call may name its own start folder (`cwd`, Vibe 3.2.9). The shell checks then run twice: from the chat's folder, and
+from the named one, where the chat's folder stays the project. Either run can deny. A `cwd` that names no folder is denied.
 """
 import importlib.util
 import json
@@ -31,18 +34,36 @@ SHELL_TOOLS = {'file_system.bash': 'Bash', 'bash': 'Bash', 'git_bash': 'Bash', '
                'powershell_stdin': 'PowerShell'}
 # Of those, the tools that type text into a running process or shell: a shell reads it as commands. The command is in `text`.
 TYPED_TEXT_TOOLS = {'process.write', 'bash_stdin', 'git_bash_stdin', 'powershell_stdin'}
+READ_TOOLS = {'file_system.read_file': 'Read', 'read_file': 'Read', 'file_system.grep': 'Grep', 'grep': 'Grep'}
 MAX_REASON = 4000
 GUARD = os.path.join(os.path.dirname(HOOKS), 'scripts', 'autopilot', 'hooks', 'guard.py')
+
+
+def load(name: str, path: str):
+    """Returns the Python file at `path` as a module."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def builder_problem(command: str, powershell: bool, cwd: str | None) -> str | None:
     """Returns why a Vibe builder run (`RS_VIBE_BUILDER`, set by scripts/vibe_run.py) may not run `command`, or None: only the
     loop pushes and talks to GitHub, and only the /rs:autopilot chat merges or clears a hold. Uses the parser of the
     autopilot's guard.py, which reads paths, `.exe`, quotes and `bash -c` / `powershell -Command`."""
-    spec = importlib.util.spec_from_file_location('autopilot_guard', GUARD)
-    guard = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(guard)
-    return guard.builder_problem(command, powershell, cwd)
+    return load('autopilot_guard', GUARD).builder_problem(command, powershell, cwd)
+
+
+def call_folder(named, chat: str) -> str | None:
+    """Returns the folder that a shell call's `cwd` names, read as Vibe reads it, or None when it names no folder. An empty
+    name is the chat's folder `chat`, which a relative name also starts from."""
+    if not isinstance(named, str):
+        return None
+    named = named.strip()
+    if os.name == 'nt':  # Vibe reads `/c/x` of Git Bash as `C:/x`
+        named = load('shell_reader', os.path.join(HOOKS, 'shell_reader.py')).native_path(named)
+    folder = os.path.join(chat, os.path.expanduser(named))
+    return folder if os.path.isdir(folder) else None
 
 
 def misspelled(target: str, folder: str) -> bool:
@@ -86,10 +107,7 @@ def deny(reason: str) -> dict:
 
 def run_group(group: str, payload: bytes) -> tuple[int, bytes, bytes]:
     """Loads hooks/check-write-edit.py, runs one of its groups and returns its exit code, stdout and stderr."""
-    spec = importlib.util.spec_from_file_location('check_write_edit', os.path.join(HOOKS, 'check-write-edit.py'))
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
-    return runner.run_group(group, payload)
+    return load('check_write_edit', os.path.join(HOOKS, 'check-write-edit.py')).run_group(group, payload)
 
 
 def decide(raw: bytes) -> dict | None:
@@ -107,6 +125,8 @@ def decide(raw: bytes) -> dict | None:
         group, claude_name = 'write-edit', FILE_TOOLS[tool]
     elif tool in SHELL_TOOLS:
         group, claude_name = 'shell', SHELL_TOOLS[tool]
+    elif tool in READ_TOOLS:
+        group, claude_name = 'read', READ_TOOLS[tool]
     else:
         return None
     tool_input = data.get('tool_input')
@@ -120,28 +140,43 @@ def decide(raw: bytes) -> dict | None:
         tool_input = {'command': tool_input.get('text')}
     if group == 'shell' and not isinstance(tool_input.get('command'), str):
         return deny(f'the {tool} call has no command text the checks can read, so it is denied.')
+    if claude_name == 'Read' and not isinstance(tool_input.get('file_path'), str):
+        return deny(f'the {tool} call has no file path the checks can read, so it is denied.')
     if group == 'write-edit':
         path, text = tool_input.get('file_path'), tool_input.get('content' if claude_name == 'Write' else 'new_string')
         if not (isinstance(path, str) and path and isinstance(text, str)):
             return deny(f'the {tool} call has no file path and text the checks can read, so it is denied.')
+    starts = [data.get('cwd')]  # the folders the checks run from: the chat's, and the one a shell call names
+    if group == 'shell' and tool not in TYPED_TEXT_TOOLS and tool_input.get('cwd') is not None:
+        chat = data.get('cwd') or os.getcwd()
+        folder = call_folder(tool_input['cwd'], chat)
+        if folder is None:
+            return deny(f'the {tool} call names a start folder (`cwd`) that the checks cannot read, so it is denied. Give the '
+                        'full path of a folder that exists, or leave `cwd` out.')
+        if os.path.realpath(folder) != os.path.realpath(chat):
+            starts.append(folder)
     if group == 'shell' and os.environ.get('RS_VIBE_BUILDER'):
-        problem = builder_problem(tool_input['command'], claude_name == 'PowerShell', data.get('cwd'))
-        if problem:
-            return deny(problem)
+        for start in starts:
+            problem = builder_problem(tool_input['command'], claude_name == 'PowerShell', start)
+            if problem:
+                return deny(problem)
     if group == 'write-edit' and os.environ.get('RS_VIBE_BUILDER'):
         problem = write_problem(tool_input.get('file_path'), data.get('cwd'))
         if problem:
             return deny(problem)
-    payload = {'hook_event_name': 'PreToolUse', 'tool_name': claude_name, 'tool_input': tool_input,
-               'cwd': data.get('cwd')}
-    code, out, err = run_group(group, json.dumps(payload).encode('utf-8'))
-    reason = err.decode('utf-8', 'replace').strip()
-    if code == 2:
-        return deny(reason or 'a check blocked this call.')
-    if code != 0:
-        return deny(f'a check failed (exit code {code}), so the call is denied. {reason}')
-    if out.strip():  # no check prints hook JSON when it allows; one that starts to must be mapped here first
-        return deny('a check printed hook JSON that this adapter does not map, so the call is denied.')
+    for number, start in enumerate(starts):
+        payload = {'hook_event_name': 'PreToolUse', 'tool_name': claude_name, 'tool_input': tool_input,
+                   'cwd': start, 'typed': tool in TYPED_TEXT_TOOLS}
+        if number:  # the chat's folder stays the only one a delete may take from
+            payload['project'] = data.get('cwd') or os.getcwd()
+        code, out, err = run_group(group, json.dumps(payload).encode('utf-8'))
+        reason = err.decode('utf-8', 'replace').strip()
+        if code == 2:
+            return deny(reason or 'a check blocked this call.')
+        if code != 0:
+            return deny(f'a check failed (exit code {code}), so the call is denied. {reason}')
+        if out.strip():  # no check prints hook JSON when it allows; one that starts to must be mapped here first
+            return deny('a check printed hook JSON that this adapter does not map, so the call is denied.')
     return None
 
 

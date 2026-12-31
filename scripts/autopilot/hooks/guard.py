@@ -1,19 +1,22 @@
 """PreToolUse guard of the autopilot (RS.AI docs/autopilot.md): `guard.py {feature key} {autopilot home} [{stage}]`.
 
 autopilot.py wires it only into the background chats it starts (`claude --bg --settings`), so no other chat runs it;
-their subagents run it too. Once the autopilot lets go of the feature (items/{key}/autopilot.on renamed to
-autopilot.off), it allows everything: the chat is mine again. With neither file there it blocks every call. Until then it
-blocks, with exit 2 and the reason on stderr:
+their subagents run it too. Shell and write calls reach it through hooks/check-write-edit.py, in that file's process.
+Once the autopilot lets go of the feature (items/{key}/autopilot.on renamed to autopilot.off), it allows everything:
+the chat is mine again. With neither file there it blocks every call. Until then it blocks, with exit 2 and the reason
+on stderr:
 - `AskUserQuestion`: the questions go to my /rs:autopilot chat through a file;
 - `gh pr merge`, `revert`, `review`, `comment`, `close`, asking someone for a review, and `gh pr create` without
   `--draft`; `gh issue comment` and `close`, which take a PR number too;
 - every write through `gh api` but a PR's or issue's text, a new issue, labels and Actions runs; every GraphQL mutation;
   a write to GitHub's API with curl or PowerShell; `gh auth token`, `gh repo sync`, gh aliases and extensions;
-- `gh pr ready` (not `--undo`) on a PR that changes a screen without the pictures and verdict (../screens.py);
+- `gh pr ready` (not `--undo`) on a PR that changes a screen without the pictures and verdict (../screens.py), and while
+  a Vibe check of the feature has no good run (../vibe_checks.py);
 - a forced push, a delete of a remote branch, `push --all` or `--mirror`, a push to a URL, and a push to main or master:
   named, or the current branch when no branch is named; a git command it does not know, which may be an alias or a plumbing push;
-- `autopilot.py`, but for `review`, `status`, `prs` and `others`: the rest is for my /rs:autopilot chat; starting another
-  Claude or Vibe, which would run without this guard, and a scheduled task, which runs outside the chat;
+- `autopilot.py`, also as `python -m autopilot`, but for `review`, `status`, `prs`, `others` and `vibe-check`: the rest is
+  for my /rs:autopilot chat; `vibe_run.py run`; starting another Claude or Vibe, which would run without this guard, also by a python or node script
+  (but not by a test file that a test runner starts), and a scheduled task, which runs outside the chat;
 - a python or node script given in the command that writes a file, `sed -i` and `perl -i`: the guard hooks check only
   Write and Edit;
 - a redirect, `tee`, `cp`, `mv` or a PowerShell write into the chat's folder, RS.AI, their worktree folders
@@ -21,8 +24,8 @@ blocks, with exit 2 and the reason on stderr:
   elsewhere, such as a temp folder or /dev/null, and a picture file are fine);
 - `../add_file.py`, which copies a binary file into a worktree, in any stage but build and change, or with a folder
   other than the chat's own item folder;
-- what turns the guard or the pre-push check off, from any tool: `guard_file` lists the files, `environment_problem` the
-  variables;
+- what turns the guard or the pre-push check off, from any tool: `guard_file` lists the files, by their name and by where they
+  really are (a link, a short Windows name), `environment_problem` the variables;
 - in the ask stage also `git commit`, `git push` and `gh pr create`, and a file write outside the ask's own folder;
 - a Bash command that only waits (`sleep N` alone, or followed by `;` or `&&` and only `echo …` or `date`, also in
   brackets): a wait is one command that ends when the thing it waits for is done.
@@ -36,13 +39,15 @@ an unknown name whose words look like a guarded command, and a text with a guard
 know.
 
 What stays possible, because this only reads what a chat starts: a program that the chat writes and builds itself (C#, a
-test that a test run looks up itself, an npm script, a Makefile, a python file whose words are put together when it runs)
-can do anything the login can. A push to main and a forced push from such a program are held by git itself, unless it turns that off (`--no-verify`,
-`git send-pack`, another `core.hooksPath`): the `pre-push` that `chat_settings` of autopilot.py sets for the chat, and that
+test that a test run looks up itself, an npm script, a Makefile, a python file that builds or passes on its words in another
+way than by strings, lists and names, or `script -c "claude …"`) can do anything the login can. A push to main and a forced push from such a program are held by git itself, unless it turns that off (`--no-verify`,
+`git send-pack`, another `core.hooksPath`): the `pre-push` that `chat_settings` of autopilot_body.py sets for the chat, and that
 this guard keeps in its place (../git-hooks/item_hooks.py). A merge, a review or a comment on GitHub from such a program is
-held by nothing. A write to a file whose name is only known when it runs is let through too.
+held by nothing. A write to a file whose name is only known when it runs is let through too, and so is a .NET call that names a
+file through a link.
 When the guard itself fails, it blocks (fails closed).
 """
+import functools
 import json
 import os
 import re
@@ -52,12 +57,12 @@ RS_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.pat
 OWN_FOLDERS = (os.path.join(RS_ROOT, "scripts", "autopilot"), os.path.join(RS_ROOT, "hooks"))
 sys.path += [OWN_FOLDERS[1], os.path.join(OWN_FOLDERS[0], "git-hooks")]
 from item_hooks import ready  # noqa: E402
-from shell_reader import (BRACES, Bare, Command, Given, Word, after_setting, bare_command, handed_on,  # noqa: E402
-                          native_path, program, read_chains, rough_chains, UNQUOTED)
+from shell_reader import (SETTERS, UNKNOWN, UNQUOTED, Bare, Command, Given, Shell, Word, after_setting, bare_command,  # noqa: E402
+                          filled, full_path, handed_on, in_temp, joined, moved_to, native_path, printed, program,
+                          read_chains, rough_chains)
 
 # subprocess, importlib and most patterns are loaded only where they are used: this runs before every shell call.
 
-UNKNOWN = "<a folder the guard cannot read>"  # where a command is after `cd "$X"` or `cd -`
 PROTECTED = {"main", "master"}
 MAX_DEPTH = 5  # a shell in a shell in a shell …
 
@@ -94,8 +99,6 @@ GUARD_OFF = "{what}: that would turn off this guard or its check on a push"
 
 # --- what a command starts ------------------------------------------------------------------------------------------
 
-# A word that is filled in when the command runs: a variable, `$( … )`, a backtick, `{a,b}` or a file pattern
-FILLED = re.compile(r"\$[\w{(@*#?!$-]|`|[*?]|\[\]?(?>[^\]]{1,255})\]|" + BRACES)
 POSIX_SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
 POWERSHELLS = ("powershell", "pwsh")
 EVALS = ("eval", "iex", "invoke-expression", "[scriptblock]::create")
@@ -106,6 +109,10 @@ SCRIPT_TEXT_FLAG = re.compile(r"-[A-Za-z]*[ceEp]|--eval|--print")
 PYTHON_TEXT_FLAG = re.compile(r"-[A-Za-z]*c")  # its `-E` takes no text
 SCRIPT_IN_FLAG = re.compile(r"(?:--(?:eval|print)=|-[A-Za-z]{0,5}?[ceE])(.*[\s(;=$].*)", re.S)  # `-c"import os"`, one word
 SCRIPT_VALUE_FLAGS = ("-X", "-W", "-r", "--require", "--import", "--loader")
+PYTHONS = re.compile(r"python[\d.]*w?|pyw?")
+MODULE_FLAG = re.compile(r"-[bBdEiIOPqRsSuvx]*m(.*)", re.S)  # `-m x`, `-mx`, `-Bm x`: behind flags that take no value
+UV_MODULE_FLAG = re.compile(r"-[A-Za-z]*m")
+MODULE_RUNNERS = ("cprofile", "profile", "pdb", "trace", "coverage", "runpy")  # they run a module or a script themselves
 SHELL_VALUE_FLAGS = ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
 SCRIPT_FILES = {".sh": "sh", ".bash": "sh", ".ps1": "powershell", ".psm1": "powershell", ".cmd": "cmd", ".bat": "cmd",
                 ".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node"}
@@ -117,7 +124,6 @@ TEXT_ONLY = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "git", "gh", "cat
              "set-content", "add-content", "out-file", "export", "for", "case", "sort", "uniq", "find", "which", "sed"}
 # Programs that write a file one of their words names, which the same command could then run
 WRITES_ITS_ARGUMENTS = ("curl", "wget", "invoke-webrequest", "iwr", "dd", "install", "rsync", "ln")
-CD_COMMANDS = ("cd", "pushd", "chdir", "set-location", "sl", "push-location")
 
 
 def starts(name):
@@ -136,16 +142,34 @@ GUARDED = re.compile(
     starts("git") + r" (?:push|send-pack|subtree push)\b|" +
     starts("gh") + r" (?:pr (?:merge|review|comment|close|revert|create|new|ready)|issue (?:comment|close)|"
     r"auth token|repo sync|alias|extension)\b|\b(?:mergePullRequest|addPullRequestReview)|"
-    r"\bautopilot(?:\.py)? (?:merge|revert|unhold|drop)\b|add_file\.py", re.I)
+    r"\bautopilot(?:_body)?(?:\.py)? (?:merge|revert|unhold|drop|skip-vibe)\b|\bvibe_run\.py run\b|add_file\.py|"
+    r"(?:" + starts(r"py(?:thon[\d.]*)?w?") + r"|\bsys\.executable(?: -\S+(?: [^-\s]\S*)?)*?) -[A-Za-z]{0,5}?m ?(?:[\w.]*\.)?add_file\b", re.I)
 # The same in two parts, the second one anywhere after the first
 GUARDED_PAIRS = ((re.compile(starts("gh") + r" api\b", re.I), re.compile(r" (?:-X|--method|-f|-F|--field|--raw-field|--input)\b", re.I)),
                  (re.compile(r"\bapi\.github\.com\b", re.I), re.compile(r"\b(?:POST|PUT|PATCH|DELETE)\b", re.I)))
-CALLS_AUTOPILOT = re.compile(r"\A(?>[\s\S]*?\bautopilot\b)[\s\S]*\bcmd_\w|\bcmd_(?:merge|revert|unhold|drop)\b")
-SCRIPT_STARTS = re.compile(r"subprocess|\bPopen\b|\bsystem\b|\bpopen\b|\bexec\w*\b|\bspawn\w*\b|child_process|\burlopen\b|"
+CALLS_AUTOPILOT = re.compile(r"\A(?>[\s\S]*?\bautopilot(?:_body)?\b)[\s\S]*\bcmd_\w|\bcmd_(?:merge|revert|unhold|drop)\b")
+ASSISTANTS = ("claude", "vibe", "codex", "gemini")
+# What starts a program, as the name of a call in python or node
+PROGRAM_STARTS = r"run|call|check_\w+|Popen|popen|system|get(?:status)?output|exec\w*|spawn\w*|create_subprocess\w*|startfile"
+# A string in a python or node script, and one word of a command there: a string, a name, or a call such as `which("x")`
+TEXT = r"""[rRbBfFuU]{0,2}(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)"""
+WORD = rf"(?:{TEXT}|[\w.]+(?:\([^()\n]*\))?(?![\w(]))"
+# Where a node script names a program it may start: the head of a list (`["claude", "-p"]`, not `d["claude"]`), and what a call
+# that starts one gets first. No two runs of spaces next to each other: the time would grow with their square.
+SCRIPT_COMMAND = (rf"(?:(?<![\w\])])\[|\b(?:{PROGRAM_STARTS})\s*\()\s*(?:[\w.]*P_\w+\s*,\s*)?(?:\[\s*)?"
+                  rf"({WORD}(?:\s*,\s*(?:\[\s*)?{WORD})*)")
+SCRIPT_NAMED = rf"\b(\w+)\s*=\s*(?:[\w.]+\(\s*)?({TEXT})"  # `exe = "claude"`, `exe = which("claude")`
+# `$(which claude)`, also between backticks, with options or a pipe: the shell starts that assistant (`command -v claude` is
+# read as `claude` itself)
+FOUND_ASSISTANT = re.compile(rf"""(?:\$\(|`)\s*which\s+(?:-\w+\s+)*["']?({'|'.join(ASSISTANTS)})(?:\.exe)?["']?(?![\w.-])"""
+                             r"""[^()`\n]*[)`]""")
+# A command text that starts an assistant, at its start or after a separator, with or without a folder before the name.
+STARTS_ASSISTANT = re.compile(rf"""(?:^|[;&|\n(`{{])[ \t"']*(?:[^\s;&|(`"']*[/\\])?({'|'.join(ASSISTANTS)})(?:\.exe|\.cmd)?(?![\w.-])""", re.I)
+SCRIPT_STARTS =re.compile(r"subprocess|\bPopen\b|\bsystem\b|\bpopen\b|\bexec\w*\b|\bspawn\w*\b|child_process|\burlopen\b|"
                            r"\brequests\b|\bhttpx?\b|\bfetch\(|`|\bStart\b", re.I)
 # A program that a script starts, whose name the shell fills in
 SCRIPT_STARTS_FILLED = re.compile(r"\b(?:system|popen|run|call|check_\w+|exec\w*|spawn\w*)\(\s*\[?\s*[rfb]*['\"]?\$[\w{(]", re.I)
-SCRIPT_LOADS = re.compile(then(r"\bimport\b", r"\bautopilot\b") + r"|\bimport_module\b|\bspec_from_file_location\b|\brunpy\b|\bexec\(")
+SCRIPT_LOADS = re.compile(then(r"\bimport\b", r"\bautopilot(?:_body)?\b") + r"|\bimport_module\b|\bspec_from_file_location\b|\brunpy\b|\bexec\(")
 # How a script in the command runs a file as code: the file after a call that loads one, a module by its name, and the folders it
 # is looked up in. `exec` and `eval` may run each file that the script names (a regex's `.exec(` is another one)
 LOADS_A_FILE = (r"\b(?:run_path|run_module|import_module|__import__|spec_from_file_location|require|import|from)\s*(?:\(\s*)?"
@@ -154,21 +178,18 @@ LOADS_A_MODULE = r"\b(?:import|from)\s+([A-Za-z_][\w.]*(?:\s*,\s*[A-Za-z_][\w.]*
 LOADS_FROM = r"\bsys\.path\.\w+\([^)'\"\n]{0,40}['\"]([^'\"\n]{1,300})['\"]"
 RUNS_A_TEXT = r"(?<![.\w])(?:exec|execfile|eval)\s*\(|\brunIn\w*Context\("
 READS_A_TEXT = r"\bopen\s*\(|\bread|\bstdin\b|\binput\(|\burlopen\b|\bargv\b|\benviron\b|\bprocess\.env\b|\bfetch\("
+# `autopilot.on` or `.off` up to the o, and the autopilot's folder: by name, or by the short name that Windows gives them
+MARK_NAME, HOME_NAME = r"(?:autopilot|autopi~\d)\.o", r"(?:\.rs-autopilot|\brs-aut~\d)"
 SCRIPT_TURNS_OFF = re.compile("|".join((
     then(r"(?:remove|rename|replace|unlink|rmtree|pop|del(?:ete)?|environ|set\w{0,40}variable|write\w*|move|open)\b",
-         r"(?:autopilot\.o(?:n|ff)\b|GIT_CONFIG_|RS_STAGE_ITEM)"),
-    then(r"\b(?:rename|replace|rmtree|move)\(", r"\.rs-autopilot"), then(r"autopilot\.on\b", r"\)\.(?:delete|moveto)\b"),
+         rf"(?:{MARK_NAME}(?:n|ff)\b|GIT_CONFIG_|RS_STAGE_ITEM)"),
+    then(r"\b(?:rename|replace|rmtree|move)\(", HOME_NAME), then(rf"{MARK_NAME}n\b", r"\)\.(?:delete|moveto)\b"),
     r"\bcore\.hooksPath\b")), re.I)
 # A file write in Python or Node: write_text, open(…, 'w'), a copy, move or delete, fs.writeFile
 SCRIPT_WRITES = (r"\.write_(?:text|bytes)\(|" + then(r"\bopen\(", r",\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+][bt+]*['\"]") +
                  r"|\.open\(\s*['\"][rbt]*[wax+]|\bshutil\.(?:copy\w*|move)\(|\bos\.(?:replace|rename|remove|unlink)\(|"
                  r"\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|copyFileSync|"
                  r"renameSync|rmSync|unlinkSync)\(")
-
-
-def filled(word):
-    """True when a part of the word is only known when the command runs."""
-    return bool(FILLED.search(getattr(word, "live", word)))
 
 
 def flat(text):
@@ -191,16 +212,12 @@ def guarded(text):
 def turns_off(text):
     """Whether a script changes what keeps the guard on. The words come first: few scripts hold one, and the pattern is slow."""
     low = text.lower()
-    return any(w in low for w in ("autopilot.o", ".rs-autopilot", "git_config_", "rs_stage_item", "core.hookspath")) and \
+    return any(w in low for w in ("autopilot.o", "autopi~", ".rs-autopilot", "rs-aut~", "git_config_", "rs_stage_item", "core.hookspath")) and \
         bool(SCRIPT_TURNS_OFF.search(text))
 
 
 def calls_autopilot(text):
     return "cmd_" in text and bool(CALLS_AUTOPILOT.search(text))
-
-
-def joined(words):
-    return Word.of(" ".join(getattr(w, "live", w) for w in words))
 
 
 class Part:
@@ -211,6 +228,7 @@ class Part:
     def __init__(self, words, before=(), here=None, command=None, inline=None, problem=None):
         self.words, self.before, self.here, self.inline, self.problem = words, before, here, inline, problem
         self.writes = command.writes if command is not None else []
+        self.reads = command.reads if command is not None else []  # the files of a `<`
         self.name = program(words[0]) if words else ""
         self.known = bool(words) and not filled(words[0])
 
@@ -222,99 +240,6 @@ class Part:
         if self.name in TEXT_ONLY and self.known:
             return None
         return next((self.words[i + 1:] for i, w in enumerate(self.words) if i and program(w) == name), None)
-
-
-# Commands that give a variable a value, and PowerShell's options that do
-SETTERS = {"for", "select", "read", "mapfile", "readarray", "printf", "getopts", "declare", "typeset", "local", "export", "readonly",
-           "unset", "let", "set-variable", "sv", "new-variable", "nv", "set-item", "remove-variable", "param"}
-PS_SETS = re.compile(r"-(?:ov|outvariable|pv|pipelinevariable|ev|errorvariable|iv|wv|\w+variable)|\[ref\].*", re.I)
-CHANGES_BY_ITSELF = ("PWD", "OLDPWD", "RANDOM", "SECONDS", "LINENO", "REPLY", "_")  # not from the environment
-
-
-class Shell:
-    """What one shell knows while the guard reads its text: the variables that hold plain text, and the files that the command
-    has written so far (None for one whose text the guard does not know)."""
-
-    def __init__(self, powershell, in_file=False):
-        self.powershell, self.in_file, self.written = powershell, in_file, {}
-        self.harmless = set()  # the python and node files read already, for a command that starts one many times
-        self.values, self.set, self.one_word = {}, [], set()  # `set`: a name for each place that gives it a value
-
-    def note_setters(self, commands):
-        """Reads which variables the commands of a text set. The value of one is known only when one place sets it."""
-        for c in commands:
-            live = [getattr(w, "live", w) for w in c]
-            if self.powershell:
-                if "in" in live[1:2]:
-                    names = re.findall(r"\$(\w+)", live[0])
-                else:
-                    until = next((i for i, w in enumerate(live) if re.search(r"^\$[^=]*=|^[-+*/%?]*=$", w)), None)
-                    names = [] if until is None else re.findall(r"\$((?:env:)?\w+)", " ".join(live[:until] + [live[until].split("=")[0]]))
-                if program(c[0]) in SETTERS or any(PS_SETS.fullmatch(w) for w in live):
-                    names += [w.lstrip("$+").split("=")[0] for w in live[1:]]
-                self.set += [n.lower() for n in names]
-                continue
-            name = program(c[0])
-            sets = name in SETTERS and name != "printf"
-            if name in ("for", "select", "printf"):
-                self.set += live[1:2] if name != "printf" else [live[i + 1] for i, w in enumerate(live[:-1]) if w == "-v"]
-                live = []
-            for i, w in enumerate(live):
-                if m := re.match(r"(\w+)(?:\[[^\]]*\])?\+?=", w):
-                    self.set += [m[1]]
-                elif sets and i:
-                    self.set += [w]
-                self.set += re.findall(r"\$\{(\w+):?=", w)
-                if not sets and not re.match(r"\w+(?:\[[^\]]*\])?\+?=", w):
-                    break
-            if c[0] == "for" and not any(filled(w) or re.search(r"\s", w) for w in c[3:]):
-                self.one_word |= {c[1]}
-
-    def value(self, name):
-        """The text of the variable as a live word, or None when the guard does not know it."""
-        times = self.set.count(name)
-        if times > 1 or any("$" in n or "`" in n for n in self.set):
-            return None
-        if times:
-            return self.values.get(name)
-        known = os.environ.get(name.removeprefix("env:")) if name.upper() not in CHANGES_BY_ITSELF else None
-        return None if known is None or filled(known) else known.replace("\\", "/")
-
-    def learn(self, words):
-        """Notes the variables that a command of only settings gives a plain text: `G=git`, `export G=git`, `$g = "git"`."""
-        if self.powershell:
-            m = re.match(r"\$((?:env:)?\w+)(?:=(.*))?$", getattr(words[0], "live", words[0]), re.I | re.S)
-            value = m and (Word.of(m[2]) if m[2] else words[2] if len(words) == 3 and words[1] == "=" else None)
-            pairs = [(m[1].lower(), value)] if value else []
-        else:
-            words = words[1:] if words[0] in ("export", "readonly", "declare", "local") else words
-            pairs = [re.match(r"([A-Za-z_]\w*)=(.*)", getattr(w, "live", w), re.S) for w in words]
-            pairs = [(m[1], Word.of(m[2])) for m in pairs] if all(pairs) else []
-        for name, value in pairs:
-            if not filled(value):
-                self.values[name] = getattr(value, "live", value)
-
-    def fill(self, words):
-        """The words with the known variables filled in. One outside quotes splits on its spaces, as in the shell."""
-        pattern = r"\$(?:\{((?:env:)?\w+)\}|((?:env:)?\w+)(?![.\[(]))" if self.powershell else r"\$(?:\{(\w+)\}|([A-Za-z_]\w*))"
-        out = []
-        for w in words:
-            live = getattr(w, "live", w)
-            if "$" not in live:
-                out.append(w)
-                continue
-
-            def value(m):
-                known = self.value((m[1] or m[2]).lower() if self.powershell else m[1] or m[2])
-                return m[0] if known is None else known
-            new = re.sub(pattern, value, live, flags=re.I)
-            if not isinstance(w, Bare) or self.powershell:
-                out.append(w if new == live else type(w).of(new))
-            elif set(re.findall(r"\$\{?(\w*)", new)) <= self.one_word and "$(" not in new and "`" not in new:
-                out += [Word.of(x) for x in new.split()]  # a word of the list of a `for`: no spaces, so it stays one word
-            else:
-                out += [w] if new == live else [(Bare if filled(x) else Word).of(x) for x in new.split()]
-        return out
 
 
 def parts(text, powershell, here, shell=None, depth=0):
@@ -345,10 +270,13 @@ def parts(text, powershell, here, shell=None, depth=0):
         if not powershell and "wsl" not in command:
             command[:], command.writes, command.reads = (list(map(in_temp, ws)) for ws in (command, command.writes, command.reads))
         for part in started(command, command, folders[-1][1], shell, depth):
-            moved = moved_to(part)
+            moved = moved_to(part.words, part.here)
             if moved is not None:
                 folders[-1] = (command.scope, moved)
             yield part
+    if FOUND_ASSISTANT.search(text):  # `"$(which claude)" -p`: read it also with the name in that place, only for this
+        again = parts(FOUND_ASSISTANT.sub(r"\1", text), powershell, here, None, depth)
+        yield from (part for part in again if part.name in ASSISTANTS)
 
 
 def started(words, command, here, shell, depth):
@@ -463,6 +391,10 @@ def started(words, command, here, shell, depth):
         yield from (p for path in module_files([Word.of(name), *args], here, shell) for p in file(path, "python", True))
     elif SCRIPT_LANGUAGES.fullmatch(name):
         k, kind = 0, "node" if name == "node" else "python"
+        at, module = python_module(name, args)
+        if module is not None and "-m" not in args[:at + 1]:  # `-mx`, `-Bm x`: also read below, as a plain flag
+            for path in module_files([module, *args[at + 1:]], here, shell):
+                yield from file(path, kind, module in ("unittest", "pytest"))
         while k < len(args) and args[k].startswith("-") and args[k] not in ("-", "-m") and not takes_text(name, args[k]):
             if attached := SCRIPT_IN_FLAG.fullmatch(getattr(args[k], "live", args[k])):
                 yield from script(Word.of(attached[1]))
@@ -498,6 +430,22 @@ def started(words, command, here, shell, depth):
 
 def takes_text(name, flag):
     return bool((PYTHON_TEXT_FLAG if name.startswith("py") else SCRIPT_TEXT_FLAG).fullmatch(flag))
+
+
+def python_module(name, args):
+    """(k, module) for what `-m x`, `-mx` or `-Bm x` of a python names, with `args[k]` the word that holds it. (0, None) for a
+    python that runs no module, and for another program."""
+    k = 0
+    while PYTHONS.fullmatch(name) and k < len(args) and args[k].startswith("-") and args[k] != "-":
+        flag = MODULE_FLAG.fullmatch(args[k])
+        if flag and flag[1]:
+            return k, Word.of(getattr(args[k], "live", args[k])[flag.start(1):])
+        if flag:
+            return (k + 1, args[k + 1]) if k + 1 < len(args) else (0, None)
+        if takes_text(name, args[k]):
+            break
+        k += 2 if args[k] in SCRIPT_VALUE_FLAGS else 1
+    return 0, None
 
 
 def inline_part(text, name, here):
@@ -579,19 +527,6 @@ def main_file(folder, kind):
     return next((p for n in names if os.path.isfile(p := os.path.normcase(os.path.normpath(os.path.join(folder, n))))), None)
 
 
-def printed(command, powershell):
-    """What a command prints: the heredoc of a `cat`, the text of an `echo`; None when the guard cannot tell."""
-    if not command:
-        return None
-    texts = [w for w in command if isinstance(w, Given)]
-    if program(command[0]) == "cat" and texts:
-        return texts[-1]
-    if program(command[0]) in ("echo", "printf", "write-output"):
-        text = joined([w for w in command[1:] if not re.fullmatch(r"-[neE]+", w)])
-        return None if re.search(r"\\\w|%", text) else text
-    return joined(command) if powershell and len(command) == 1 else None  # `"git push" | iex`
-
-
 def installed(word, here, may_be_cmd, written):
     """The name of an installed program that is a script itself, such as `npm` for `npm.cmd`, or None: also for one that the
     command writes, or that is in the folder, as cmd starts that one first."""
@@ -606,7 +541,15 @@ def installed(word, here, may_be_cmd, written):
 
 
 def script_parts(path, kind, here, shell, depth, test=False):
-    """The Parts of a script file that a command runs. A shell script is read as commands, also one of the repo. Of a python
+    """The Parts of a script file that a command runs. `autopilot.py` only loads autopilot_body.py beside it, so that one
+    is read too, also for a copy of it under another name (file_parts puts it in `bodies`)."""
+    bodies = []
+    found = file_parts(path, kind, here, shell, depth, bodies, test)
+    return [*found, *(part for body in bodies for part in file_parts(body, "python", here, shell, depth, [], test))]
+
+
+def file_parts(path, kind, here, shell, depth, bodies, test=False):
+    """The Parts of one script file. A shell script is read as commands, also one of the repo. Of a python
     or node file only what the chat wrote counts: the lines that are not on the repo's default branch. `test`: a test run gets
     the file by its name (test_problem)."""
     name = f"`{path}`"
@@ -614,22 +557,36 @@ def script_parts(path, kind, here, shell, depth, test=False):
     def hidden(why):
         return [Part([], here=here, problem=HIDDEN_FILE.format(name=name, why=why))]
 
+    def note_body(text):
+        """Whether the script is a python loader of autopilot_body. The body beside the path it is run by, also a link's
+        path, goes in `bodies`."""
+        first = text.lstrip("\n").split("\n", 1)[0]  # note_writes puts a new line before the text of a new file
+        python = kind == "python" or kind is None and first.startswith("#!") and "python" in first  # a written `./run`
+        if not python or "autopilot_body" not in text:
+            return False
+        body = os.path.join(os.path.dirname(full), AUTOPILOT_FILES[1])
+        if body != full and (body in shell.written or os.path.isfile(body)):
+            bodies.append(body)
+        return True
+
     full = full_path(path, here)
     if filled(path) or full is None:
         if shell.in_file and kind in ("python", "node"):  # a script of the repo that finds its own folder
             return []
         return hidden("write its path and that of a `cd` before it out in full, without a variable or `$( … )`; for a temp "
                       "folder, take a name of your own in place of `mktemp`")
+    whole, old = None, ()
     if kind in ("python", "node") and os.path.isdir(full):
         if any(p.startswith(full + os.sep) for p in shell.written):
             return hidden("the same command writes in that folder: write the file with the Write tool, and run it in a call of its own")
         full = main_file(full, kind) or os.path.join(full, "index.js")
-    if full in shell.harmless - shell.written.keys() or any(inside(full, folder) for folder in OWN_FOLDERS):
+    if full in shell.harmless - shell.written.keys() or surely_in(full, OWN_FOLDERS):
         return []  # RS.AI's own scripts: a chat cannot change them, and the checks on their command line hold
     if full in shell.written:
         text = shell.written[full]
         if text is None:
             return hidden("it is written by the same command: write it with the Write tool, and run it in a call of its own")
+        note_body(text)
     else:
         try:
             with open(full, "rb") as f:
@@ -646,9 +603,11 @@ def script_parts(path, kind, here, shell, depth, test=False):
         if len(data) > 2_000_000:
             return hidden("it is over 2 MB")
         text = data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", "replace")
-        named = guarded(text) or turns_off(text) or calls_autopilot(text)
+        loader = note_body(text)
+        named = guarded(text) or turns_off(text) or calls_autopilot(text) or kind in ("python", "node") and assistant_start(text)
         if kind in ("python", "node") and not named:
-            shell.harmless.add(full)
+            if not loader:  # a loader is read again: its body may change between two runs
+                shell.harmless.add(full)
             return []
         default = on_default_branch(full)
         if kind in ("python", "node"):
@@ -657,11 +616,11 @@ def script_parts(path, kind, here, shell, depth, test=False):
                 return []
             if test:
                 return [Part([], here=here, problem=test_problem(text, old))]
-            text = "\n".join(line for line in text.splitlines() if line not in old)
+            whole, text = text, "\n".join(line for line in text.splitlines() if line not in old)
         elif default is not None and not named and default.splitlines() == text.splitlines():
             return []  # my own script, such as `gradlew`, that names nothing this guards
     if kind in ("python", "node"):
-        return [Part([], here=here, problem=test_problem(text) if test else script_problem(text))]
+        return [Part([], here=here, problem=test_problem(text) if test else script_problem(text, whole, old))]
     if kind == "cmd":
         text = re.sub(r"(?im)^\s*(?:rem\b|::).*$", "", re.sub(r"%[\w~]+%?", "$X", re.sub(r"\^(.)", r"\1", text)))
     powershell = kind in ("powershell", "cmd")
@@ -674,8 +633,9 @@ def on_default_branch(path):
     return p.stdout if p.returncode == 0 else None
 
 
-def script_problem(text):
-    """Why a python or node script may not run, or None: it starts a guarded command, or turns the guard off."""
+def script_problem(text, whole=None, old=()):
+    """Why a python or node script may not run, or None: it starts a guarded command or another assistant, or turns the guard
+    off. `whole` and `old`: the file that `text` holds the new lines of, and its other lines."""
     if turns_off(text):
         return GUARD_OFF.format(what="a script that changes the guard's own files or settings")
     if SCRIPT_LOADS.search(text) and calls_autopilot(text):
@@ -683,11 +643,222 @@ def script_problem(text):
     if (held := guarded(text)) and SCRIPT_STARTS.search(text):
         return (f"a script that starts programs and holds `{held[:60]}`: run that command as one of its own, so the guard can read "
                 "it. A test file that only holds the words runs with `python -m unittest {file}`")
+    return assistant_start(whole or text, old)
+
+
+def assistant_start(text, old=()):
+    """Why a python or node script may not run, or None: it starts another assistant, by a command that is written out.
+    Free is what is free on the command line. `old`: the lines that the chat did not write."""
+    low = text.lower()
+    if not any(name in low for name in ASSISTANTS) or not SCRIPT_STARTS.search(text):
+        return None
+    import ast
+    import shlex
+    try:
+        starts = python_starts(ast.parse(text), text.splitlines(), old)
+    except (SyntaxError, ValueError, RecursionError):  # node, or python that cannot run
+        starts = written_starts("\n".join(line for line in text.splitlines() if line not in old))
+    lines = []
+    for words in filter(None, starts):
+        if words[1:] and program(words[1]) == program(words[0]) in ASSISTANTS:  # `os.execvp("claude", ["claude", …])`
+            words = [words[0], *words[2:]]
+        lines.append(shlex.join(words))
+        if re.search(r"\s", words[0]):  # `os.system("claude -p x")`: the first word is a whole command line
+            lines.append(words[0])
+    for line in lines:  # it grows with what `bash -c` gets
+        line = FOUND_ASSISTANT.sub(r"\1", line)
+        try:
+            commands = [command for chain in read_chains(line, False) for command in chain]
+        except ValueError:
+            commands = [line.split()]
+        for words in map(bare_command, commands):
+            name = program(words[0]) if words else ""
+            if name in POSIX_SHELLS or name in POWERSHELLS:
+                lines += [b for a, b in zip(words, words[1:]) if re.fullmatch(r"-\w*c|-c\w*", a, re.I)]
+            elif problem := assistant_problem(name, words):
+                return problem
+    return None
+
+
+def python_starts(tree, lines, old):
+    """The commands that a python script starts on a line of its own, each as a list of words. A name stands for what the file
+    gives it, also a parameter for what a call in the file passes. What is only known when it runs reads as `x`."""
+    import ast
+    values, functions, calls, changed = {}, {}, [], set()  # `changed`: names that `+=`, `append` or the like add to
+    todo = [(tree, ())]  # each node with the functions around it: a name of one function is no name of another
+    for node, scope in todo:  # it grows on the way
+        targets, given = [], []
+        if isinstance(node, ast.Assign):
+            targets, given = node.targets, [node.value]
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            targets, given = [node.target], [node.value] if node.value else []
+        elif isinstance(node, ast.AugAssign):
+            targets, given = [node.target], [node.value]
+        elif isinstance(node, (ast.For, ast.comprehension)):  # the name stands for one item: `node.iter[…]`
+            item = ast.Subscript(value=node.iter, slice=ast.Constant(value=0), ctx=ast.Load())
+            targets, given = [node.target], [ast.copy_location(item, node.iter)]
+        elif isinstance(node, ast.Call):
+            calls.append((node, scope))
+            if getattr(node.func, "attr", "") in ("append", "extend", "insert") and isinstance(node.func.value, ast.Name):
+                targets, given = [node.func.value], node.args[-1:]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions[node.name] = (node, (*scope, node))
+        for target in targets:
+            if name := getattr(target, "id", None) or getattr(target, "attr", None):
+                place = (scope if isinstance(target, ast.Name) else (), name)
+                values.setdefault(place, []).extend((value, scope) for value in given)
+                if isinstance(node, (ast.AugAssign, ast.Call)):
+                    changed.add(place)
+        inner = (*scope, node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else scope
+        todo += [(child, inner) for child in ast.iter_child_nodes(node)]
+    for call, scope in calls:
+        if found := functions.get(getattr(call.func, "id", None) or getattr(call.func, "attr", None)):
+            function, inside_it = found
+            names = [a.arg for a in (*function.args.posonlyargs, *function.args.args) if a.arg not in ("self", "cls")]
+            for name, value in [*zip(names, call.args), *((k.arg, k.value) for k in call.keywords if k.arg)]:
+                values.setdefault((inside_it, name), []).append((value, scope))
+
+    read, looked_up = [], [0]  # the expressions that the command of one call was read from, and the names among them
+
+    def bare(ways):
+        """The assistant alone for each word list that starts one: no word after it makes it free."""
+        return [[found[1].lower()] for way in ways if (found := STARTS_ASSISTANT.search(" ".join(way)))]
+
+    def some(ways):
+        """The word lists without doubles: each one that names an assistant, and at most 16 others. More than 64 that name
+        one read as that assistant alone: none drops out unjudged."""
+        naming, other = {}, {}
+        for way in ways:
+            low = " ".join(way).lower()
+            found = next((name for name in ASSISTANTS if name in low), None)
+            (naming if found else other)[tuple(way)] = found
+        if len(naming) > 64:
+            return [[next(iter(naming.values()))]]
+        return [list(way) for way in (*naming, *list(other)[:16])] or [["x"]]
+
+    def of_name(node, scope, seen, read_as):
+        """What the values of the name `node` stand for, each read by `read_as`, or None when the file gives it none."""
+        name = getattr(node, "id", None) or getattr(node, "attr", None)
+        place = next((p for k in range(len(scope), -1, -1) if (p := (scope[:k], name)) in values), None) if name else None
+        if not place or place in seen:
+            return None
+        looked_up[0] += 1
+        if looked_up[0] > 500:  # names that stand for each other many times over: not to be read, so not allowed
+            return [[ASSISTANTS[0]]]
+        ways = some(way for value, there in values[place] for way in read_as(value, there, seen | {place}))
+        return some([*ways, *bare(ways)]) if place in changed else ways  # what it holds after a change is not known
+
+    def one_of(node, scope, seen):
+        """The word lists that one item of `node` can stand for."""
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            items = [x for x in (*node.keys, *node.values) if x] if isinstance(node, ast.Dict) else node.elts
+            return some(way for x in items for way in words(x, scope, seen))
+        return of_name(node, scope, seen, one_of) or words(node, scope, seen)
+
+    def together(items):
+        """Each way to join one word list of each item, of at most 64 words. An assistant in what is cut off stays."""
+        result, cut = [[]], []
+        for ways in items:
+            joined = [head + tail for head in result for tail in ways]
+            cut += bare(way[64:] for way in joined if len(way) > 64)
+            result = some(way[:64] for way in joined)
+        return some([*result, *cut]) if cut else result
+
+    def short(texts):
+        """Each text as one word of at most 4000 letters. An assistant in what is cut off stays."""
+        return some([*([text[:4000]] for text in texts), *bare([text] for text in texts if len(text) > 4000)])
+
+    def words(node, scope, seen):
+        """The word lists that `node` can stand for."""
+        read.append(node)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            return [[node.value if isinstance(node.value, str) else node.value.decode("utf-8", "replace")]]
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):  # what it runs over, and what it makes
+            made = (*(g.iter for g in node.generators), node.elt)
+            return some(way for x in made for way in words(x, scope, seen))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return together(words(x, scope, seen) for x in node.elts)
+        if isinstance(node, ast.Dict):
+            return one_of(node, scope, seen)
+        if isinstance(node, ast.Subscript):
+            return one_of(node.value, scope, seen)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Add):
+                return together(words(x, scope, seen) for x in (node.left, node.right))
+            if isinstance(node.op, ast.Div):  # a path
+                return words(node.right, scope, seen)
+            return some(way for x in (node.left, node.right) for way in words(x, scope, seen))  # `"… %s" % x`, `1 * […]`
+        if isinstance(node, (ast.Starred, ast.NamedExpr, ast.Await, ast.FormattedValue)):
+            return words(node.value, scope, seen)
+        if isinstance(node, ast.JoinedStr):
+            return short(["".join(" ".join(words(x, scope, seen)[0]) for x in node.values)])
+        if isinstance(node, (ast.IfExp, ast.BoolOp)):
+            either = [node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values
+            return some(way for x in either for way in words(x, scope, seen))
+        if ways := of_name(node, scope, seen, words):
+            return ways
+        if isinstance(node, ast.Call):
+            of = node.func.value if isinstance(node.func, ast.Attribute) else None
+            if getattr(node.func, "attr", "") == "join" and len(node.args) == 1 and isinstance(of, (ast.Constant, ast.Name)):
+                separators = [" ".join(way) for way in words(of, scope, seen)]
+                return short([sep.join(way) for sep in separators for way in words(node.args[0], scope, seen)])
+            # `shutil.which("claude")`, `os.environ.get("X", "claude")`, `"claude {}".format(x)`, `cmd.replace(…)`, `d.keys()`
+            made = getattr(node.func, "attr", "") in ("format", "format_map", "replace", "removeprefix", "removesuffix")
+            inside = [*node.args, *([of] if of and (made or isinstance(of, ast.Constant) or not node.args) else [])]
+            ways = [way for x in inside for way in words(x, scope, seen)]
+            # what a text method makes of its text is not known: no word after the name makes it free
+            return some([*ways, *(bare(words(of, scope, seen)) if made and of else [])])
+        return [["x"]]
+
+    starts = []
+    for call, scope in calls:
+        name = getattr(call.func, "id", None) or getattr(call.func, "attr", "")
+        if not re.fullmatch(PROGRAM_STARTS, name):
+            continue
+        args = call.args
+        if args and str(getattr(args[0], "attr", "")).startswith("P_"):  # the mode of `os.spawnv`
+            args = args[1:]
+        if not re.search("exec|spawn", name):  # these take the command word by word
+            args = args[:1]
+        named = [(k.arg, k.value) for k in call.keywords]
+        for arg, value in named:  # it grows on the way: `**{"args": […]}`
+            if arg is None and isinstance(value, ast.Dict):
+                named += [(getattr(key, "value", None), v) for key, v in zip(value.keys, value.values)]
+        read.clear()
+        looked_up[0] = 0
+        found = together(words(a, scope, frozenset()) for a in args) if args else []
+        found += [way for arg, value in named if arg == "args" for way in words(value, scope, frozenset())]
+        if any(line not in old for node in (call, *read) for line in lines[node.lineno - 1:node.end_lineno]):
+            starts += found
+    return starts
+
+
+def written_starts(text):
+    """The commands that a node script names, each as a list of words, read by their form."""
+    names, starts = dict(re.findall(SCRIPT_NAMED, text)), []
+    for items in re.findall(SCRIPT_COMMAND, text):
+        words = []
+        for token in re.findall(WORD, items):
+            token = names.get(token, token)
+            string = re.fullmatch(rf"(?:[\w.]+\(\s*)?({TEXT})\s*\)?", token)
+            words.append(string[1].lstrip("rRbBfFuU")[1:-1].replace('\\"', '"').replace("\\'", "'") if string else "x")
+        starts.append(words)
+    return starts
+
+
+def assistant_problem(name, words):
+    """Why the command `words`, which starts the program `name`, may not run, or None: it is another assistant."""
+    # `claude auth --help` only shows its help; after another option the word may be the value of that one
+    first_option = next((w for w in words[1:] if w.startswith("-") or filled(w)), None)
+    if name in ASSISTANTS and not (set(words[1:2]) & ASSISTANT_READS or first_option in ("--help", "-h")):
+        live = (". For a proof that needs a live Vibe, a build or change runs `autopilot.py vibe-check` (docs/autopilot.md → "
+                "Vibe checks)") if name == "vibe" else ""
+        return f"{name}: another {name} started from here runs without this guard. Use a subagent{live}"
     return None
 
 
 # What starts a program or sends a request, as the name of a call in python
-TEST_STARTS = r"run|call|check_\w+|Popen|popen|system|get(?:status)?output|exec\w*|spawn\w*|create_subprocess\w*|startfile|urlopen|Request|request|post|put|patch"
+TEST_STARTS = PROGRAM_STARTS + r"|urlopen|Request|request|post|put|patch"
 
 
 def test_problem(text, old=()):
@@ -759,41 +930,73 @@ def note_writes(part, given, shell):
         shell.written |= dict.fromkeys(filter(None, (full_path(w, part.here) for w in part.words[1:] if not filled(w))))
 
 
-def in_temp(word):
-    """A word such as `/tmp/x` with the folder that Git Bash means on Windows: the temp folder."""
-    live = getattr(word, "live", word)
-    if os.name != "nt" or isinstance(word, Given) or not re.match(r"/tmp(?:/|$)", live) or ".." in live.split("/"):
-        return word
-    import tempfile
-    return type(word).of(tempfile.gettempdir().replace("\\", "/") + live[4:])
-
-
-def full_path(path, here):
-    """The path as the command reads it, or None after a `cd` the guard cannot read."""
-    path = native_path(os.path.expanduser(path))
-    if not os.path.isabs(path) and here == UNKNOWN:
-        return None
-    return os.path.normcase(os.path.abspath(os.path.join(here or os.getcwd(), path)))
-
-
 def inside(path, folder, cwd=None):
-    """Whether `path` is `folder` itself or lies in it: `cp a {folder}` writes into it too."""
+    """Whether `path` is `folder` itself or lies in it, as text: `cp a {folder}` writes into it too. The same file can have
+    another name, so a check of a path from a command or a tool asks `may_be_in` or `surely_in`."""
     full = os.path.normcase(os.path.abspath(os.path.join(cwd or os.getcwd(), path)))
     return (full + os.sep).startswith(os.path.normcase(os.path.abspath(folder)) + os.sep)
 
 
-def moved_to(part):
-    """The folder a `cd`, `pushd` or `Set-Location` moves to, UNKNOWN when it cannot be read, or None when the part is no
-    such command."""
-    if part.name not in CD_COMMANDS or not part.known:
-        return UNKNOWN if part.name in ("popd", "pop-location") else None
-    target = next((w for w in part.words[1:] if not re.fullmatch(r"-\w+|/d", w, re.I)), "~")
-    if target == "-" or filled(target) or "%" in target or part.words[1:2] == ["-"]:
-        return UNKNOWN
-    target = native_path(os.path.expanduser(target))
-    if target.startswith(("/", "\\")) and os.name == "nt" or (not os.path.isabs(target) and part.here == UNKNOWN):
-        return UNKNOWN  # another folder of Git Bash, such as /usr, or a folder on the current drive: not read here
-    return os.path.normpath(os.path.join(part.here or os.getcwd(), target))
+def drive_path(path):
+    """A Windows path without what may stand before its drive: `\\\\?\\C:\\x` and `\\\\localhost\\C$\\x` are `C:\\x`. A drive share of
+    another PC reads as one of this PC: that can only block more."""
+    # `?.*`: off_problem makes a `?` a `*`
+    path = re.sub(r"^[\\/]{2}[?.*][\\/](?:UNC([\\/])|(?=[A-Za-z]:))", r"\1\1", path, flags=re.I)
+    return re.sub(r"^[\\/]{2}[^\\/]+[\\/]([A-Za-z])\$(?:[\\/]|$)", r"\1:/", path)
+
+
+@functools.lru_cache(maxsize=None)  # the guarded folders are asked for again and again
+def real_path(path):
+    """Where the full `path` really is: without the links and the short Windows names (`AUTOPI~1`) in it. What does not exist yet
+    keeps its name, in the real folder around it. None when the system cannot tell."""
+    try:
+        if os.name != "nt":
+            return os.path.realpath(path)
+        path = drive_path(path)
+        if re.match(r"[\\/]{2}[?.*][\\/][^\\/]+[\\/]", path):  # a disk under another name: `\\?\Volume{…}\x`
+            return None
+        if re.match(r"[\\/]{2}", path):  # another PC, which may take seconds to answer, or a device such as `nul`
+            return os.path.normcase(os.path.abspath(path))
+        # Git Bash goes up from the folder that a link leads to, but realpath takes a `..` out of the text first
+        start, *rest = re.split(r"[\\/]\.\.(?=[\\/]|$)", path)
+        real = os.path.realpath(start + os.sep)
+        for part in rest:
+            real = os.path.realpath(os.path.dirname(real) + part)
+        return os.path.normcase(drive_path(real))
+    except (OSError, ValueError):
+        return None
+
+
+def real_folder(folder):
+    return real_path(os.path.abspath(folder)) or folder
+
+
+def real_paths(path):
+    """The places on disk that `path` may stand for: two when a `..` in it comes after a link, as one program takes it out of the
+    text and another goes up from the real folder."""
+    return {real_path(p) for p in ((os.path.abspath(path), path) if ".." in path else (os.path.abspath(path),))}
+
+
+def may_be_in(path, folders):
+    """Whether `path` lies in one of these guarded folders, by its name or by where it really is. Also when the system cannot
+    tell where that is."""
+    return any(inside(path, folder) for folder in folders) or \
+        any(real is None or any(inside(real, real_folder(folder)) for folder in folders) for real in real_paths(path))
+
+
+def surely_in(path, folders):
+    """The same for folders in which more is allowed: by its name and by where it really is, so a link that leads out of them does
+    not count."""
+    return any(inside(path, folder) for folder in folders) and \
+        all(real is not None and any(inside(real, real_folder(folder)) for folder in folders) for real in real_paths(path))
+
+
+def whole_path(path, here):
+    """full_path with each `..` still in it, as real_paths needs it."""
+    written = os.path.expanduser(path)
+    if os.name == "nt":  # Git Bash's `/c/x`: native_path would take a `..` out of it
+        written = re.sub(r"^/([a-zA-Z])(?:/|$)", lambda m: f"{m[1].upper()}:/", written)
+    return full_path(path, here) and os.path.join(here or os.getcwd(), native_path(written))
 
 
 # --- git ------------------------------------------------------------------------------------------------------------
@@ -1186,12 +1389,29 @@ def screens():
     """../screens.py, loaded only for a publish, so other commands get no slower."""
     global _screens
     if not _screens:
-        import importlib.util
-        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "screens.py")
-        spec = importlib.util.spec_from_file_location("autopilot_screens", path)
-        _screens = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_screens)
+        _screens = beside("screens")
     return _screens
+
+
+def beside(name):
+    """The module `../{name}.py`."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"autopilot_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def checks_problem(chat):
+    """A PR stays a draft while a Vibe check of its feature has no good run (`autopilot.py vibe-check`)."""
+    if not chat.home:
+        return None
+    key = os.path.basename(chat.item_dir)
+    if not os.path.exists(os.path.join(chat.home, "vibe-checks", f"{key}.json")):
+        return None
+    why = beside("vibe_checks").refusal(chat.home, key)
+    return f"gh pr ready: the PR stays a draft: {why}" if why else None
 
 
 def pr_info(target, repo, cwd):
@@ -1227,13 +1447,16 @@ def ready_args(args):
 
 
 def ready_problem(part, chat):
-    """Publishing a PR that changes a screen needs the pictures and a verdict (rules/screens.md)."""
+    """Publishing needs a good run of each Vibe check, and for a PR that changes a screen the pictures and a verdict
+    (rules/screens.md)."""
     args = part.at("gh")
     found = ready_args(args) if args else None
     if found is None:
         return None
     if any(filled(a) for a in args):
         return NAMED_WHEN_RUN.format(name="gh pr ready", what="the PR")
+    if problem := checks_problem(chat):
+        return problem
     try:
         with open(os.path.join(chat.item_dir, "item.json"), encoding="utf-8") as f:
             repo = json.load(f)["repo"]
@@ -1257,11 +1480,15 @@ def ready_problem(part, chat):
 
 # --- the autopilot, and what turns the guard off --------------------------------------------------------------------
 
+AUTOPILOT_FILES = ("autopilot.py", "autopilot_body.py")  # the command, and the code it loads
 AUTOPILOT_MERGES = ("merge", "revert", "unhold", "drop")
-AUTOPILOT_FREE = ("review", "status", "prs", "others", "--help", "-h")
-ASSISTANTS = ("claude", "vibe", "codex", "gemini")
+AUTOPILOT_FREE = ("review", "status", "prs", "others", "vibe-check", "--help", "-h")
+STARTS_IN_AUTOPILOT = ("review", "vibe-check")  # of those, what a Vibe check may not run either: they start an agent
 ASSISTANT_READS = {"--version", "-v", "agents", "doctor"}
-GUARD_VARIABLES = re.compile(r"^(?:\$?env:|-)?\{?(?:GIT_CONFIG(?:_\w+)?|RS_STAGE_ITEM|BASH_ENV|GIT_EXEC_PATH|GIT_WORK_TREE)\b|^env:.*[*?$]", re.I)
+GUARD_VARIABLES = re.compile(r"^(?:\$?env:|-)?\{?(?:GIT_CONFIG(?:_\w+)?|RS_STAGE_ITEM|RS_VIBE_\w*|BASH_ENV|GIT_EXEC_PATH|GIT_WORK_TREE)\b|"
+                             r"^env:.*[*?$]", re.I)
+# The variables that mark a stage's and a builder's run: without them a command would count as one of mine
+MARK_VARIABLES = re.compile(r"^(?:\$?env:|-)?\{?(?:RS_STAGE_ITEM|RS_VIBE_\w*)\b", re.I)
 SETS_VARIABLES = {"export", "unset", "declare", "typeset", "local", "readonly", "set", "setx", "remove-item", "ri", "rm", "del",
                   "clear-item", "cli", "set-item", "si", "new-item", "ni", "rename-item", "clear-variable"}
 ALIASES = ("alias", "set-alias", "sal", "new-alias", "nal", "doskey", "hash", "enable")
@@ -1288,18 +1515,24 @@ class Chat:
 
 
 def guard_file(path, chat):
-    """Whether the file `path` keeps the guard on: its code and hooks, the autopilot's files other than this chat's own folder,
-    the `autopilot.on` and git hooks in that one, Claude's settings, and what a shell, git and gh read when they start."""
-    full = os.path.normcase(os.path.abspath(path))
+    """Whether the file `path` keeps the guard on, by its name or by where it really is."""
+    return keeps_guard(os.path.normcase(os.path.abspath(path)), chat, lambda folder: folder) or \
+        any(real is None or keeps_guard(real, chat, real_folder) for real in real_paths(path))
+
+
+def keeps_guard(full, chat, at):
+    """Whether `full` is the guard's code and hooks, the autopilot's files other than this chat's own folder, the `autopilot.on` and
+    git hooks in that one, Claude's settings, or what a shell, git and gh read when they start. `at`: gives a folder as `full` is
+    written: as text, or where it really is."""
     slashed = full.replace("\\", "/")
-    if inside(full, chat.item_dir):
-        return os.path.basename(full).startswith("autopilot.o") or inside(full, os.path.join(chat.item_dir, "git-hooks"))
+    if inside(full, at(chat.item_dir)):
+        return os.path.basename(full).startswith("autopilot.o") or inside(full, at(os.path.join(chat.item_dir, "git-hooks")))
     if os.path.basename(full) == "plan-changes.md":  # a chat with no plan doc writes its changes there
         return False
     import tempfile
-    throwaway = re.search(r"/(?:[^/]+\.)?worktrees/", slashed) or inside(full, tempfile.gettempdir())  # no chat reads its settings there
-    user = os.path.normcase(os.path.expanduser("~")).replace("\\", "/") + "/"
-    return any(inside(full, p) for p in chat.guarded) or bool(SETTINGS_FILE.search(slashed) and not throwaway) or \
+    throwaway = re.search(r"/(?:[^/]+\.)?worktrees/", slashed) or inside(full, at(tempfile.gettempdir()))  # no chat reads its settings there
+    user = os.path.normcase(at(os.path.expanduser("~"))).replace("\\", "/") + "/"
+    return any(inside(full, at(p)) for p in chat.guarded) or bool(SETTINGS_FILE.search(slashed) and not throwaway) or \
         (slashed.startswith(user) and bool(START_FILES.match(slashed[len(user):])))
 
 
@@ -1312,14 +1545,22 @@ def may_be_own(name):
         return False
     import glob
     places = {RS_ROOT, os.path.dirname(OWN_FOLDERS[0]), *OWN_FOLDERS, *(os.path.join(OWN_FOLDERS[0], f) for f in ("hooks", "git-hooks"))}
-    return any(inside(p, own) or inside(own, p) for place in places for p in glob.iglob(os.path.join(glob.escape(place), name))
-               for own in OWN_FOLDERS)
+    return any(may_be_in(p, OWN_FOLDERS) or any(may_be_in(own, (p,)) for own in OWN_FOLDERS)
+               for place in places for p in glob.iglob(os.path.join(glob.escape(place), name)))
 
 
 def takes_guard_away(pattern, chat):
-    """Whether what a remover gets, a path that may hold `*` for what is filled in, is or holds a guarded folder or file."""
+    """Whether what a remover gets, a path that may hold `*` for what is filled in, is or holds a guarded folder or file, by its name
+    or by where it really is."""
+    places = (*chat.guarded, *(os.path.join(chat.item_dir, name) for name in ("autopilot.on", "git-hooks/pre-push")))
+    return holds_one(os.path.normcase(os.path.abspath(pattern)), places) or \
+        any(real is None or holds_one(real, map(real_folder, places)) for real in real_paths(pattern))
+
+
+def holds_one(pattern, places):
+    """Whether `pattern` matches one of these places or a folder around it."""
     import fnmatch
-    for place in (*chat.guarded, *(os.path.join(chat.item_dir, name) for name in ("autopilot.on", "git-hooks/pre-push"))):
+    for place in places:
         place = os.path.normcase(os.path.abspath(place))
         while place:
             if fnmatch.fnmatchcase(place, pattern):
@@ -1328,12 +1569,24 @@ def takes_guard_away(pattern, chat):
     return False
 
 
-def environment_problem(part):
-    """What takes the pre-push check out of the environment (`chat_settings`), or runs a file at the start of a shell."""
+def set_names(part):
+    """The words of a command that may name a variable it sets or takes out."""
     names = list(part.before)
     if part.name in SETS_VARIABLES or part.name in SETTERS or part.words[:1] and part.words[0].startswith("$"):
         names += part.words
-    names += [w[m.start() + 2:] for w in part.words if (m := re.search(r"\$\{\w+:?=", w))]  # `${name:=text}` sets it too
+    return names + [w[m.start() + 2:] for w in part.words if (m := re.search(r"\$\{\w+:?=", w))]  # `${name:=text}` sets it too
+
+
+def marks_problem(part):
+    """A Vibe builder or check may not change the variables that mark it."""
+    if hit := next((w for w in set_names(part) if MARK_VARIABLES.match(w)), None):
+        return GUARD_OFF.format(what=f"a change of {hit.split('=')[0]}")
+    return None
+
+
+def environment_problem(part):
+    """What takes the pre-push check out of the environment (`chat_settings`), or runs a file at the start of a shell."""
+    names = set_names(part)
     if part.name in ("unset", "export", "declare") and any(filled(w.split("=")[0]) for w in part.words[1:]):
         return NAMED_WHEN_RUN.format(name=part.name, what="the variable's name")
     if hit := next((w for w in names if GUARD_VARIABLES.match(w)), None):
@@ -1363,13 +1616,13 @@ def off_problem(part, chat):
     for t in targets:
         live = getattr(t, "live", t)
         if re.match(r"\$[\w{(]", live) or re.match(r"\$\(\)", live):  # it can be any path: only the name tells
-            if re.search(r"autopilot\.o(?:n|ff)?\b", t, re.I):
+            if re.search(MARK_NAME + r"(?:n|ff)?\b", t, re.I):
                 return GUARD_OFF.format(what=f"a change of {t}")
             continue
         pattern = Word.of(re.sub(r"\$\(\)|\$\{\w+[^}]*\}|\$\w+|\{[^{}]*\}|[*?]+", "*", live))
-        full = full_path(pattern, part.here)
+        full = whole_path(pattern, part.here)
         if full is None:
-            if re.search(r"autopilot\.o|\.rs-autopilot", t, re.I):
+            if re.search(f"{MARK_NAME}|{HOME_NAME}", t, re.I):
                 return GUARD_OFF.format(what=f"a change of {t}")
             if may_be_own(pattern):
                 return GUARD_OFF.format(what=f"a change of {t} in {MAYBE_OWN}")
@@ -1384,18 +1637,31 @@ def autopilot_problem(part):
     words = part.words
     if not words or part.name in TEXT_ONLY and part.known:
         return None
+    script = script_at(words)
+    modules = {at for at, names, _ in run_modules(part) if {"autopilot", "autopilot_body"} & names}
     for i, w in enumerate(words):
-        if program(w) != "autopilot.py":
+        if i not in modules and program(w) not in AUTOPILOT_FILES and \
+                not (i == script and program(real_script(part, i)) in AUTOPILOT_FILES):
             continue
         command = next(iter(words[i + 1:]), None)
         if command in AUTOPILOT_MERGES:
             return f"autopilot.py {command}: only my /rs:autopilot chat merges, reverts, drops or clears a hold, under its merge rule"
-        if script_at(words) == i and command is not None and command not in AUTOPILOT_FREE and not own_home(part):
-            return f"autopilot.py {command}: only my /rs:autopilot chat runs that; yours are {', '.join(AUTOPILOT_FREE[:4])}"
-    # `claude auth --help` only shows its help; after another option the word may be the value of that one
-    first_option = next((w for w in words[1:] if w.startswith("-") or filled(w)), None)
-    if part.name in ASSISTANTS and not (set(words[1:2]) & ASSISTANT_READS or first_option in ("--help", "-h")):
-        return f"{part.name}: another {part.name} started from here runs without this guard. Use a subagent"
+        # behind a module, the word after `autopilot.py` may be another file or option of that module
+        ran = script == i or i in modules and not (command == "-m" or str(command).lower().endswith(".py"))
+        if ran and command in STARTS_IN_AUTOPILOT and os.environ.get("RS_VIBE_CHECK"):
+            return f"autopilot.py {command}: a Vibe check starts no other agent"
+        if ran and command is not None and command not in AUTOPILOT_FREE and not own_home(part):
+            yours = ", ".join(c for c in AUTOPILOT_FREE if not c.startswith("-"))
+            return f"autopilot.py {command}: only my /rs:autopilot chat runs that; yours are {yours}"
+    modules = {at for at, names, _ in run_modules(part) if "vibe_run" in names}
+    for i, w in enumerate(words):
+        ran = i in modules or i == script and program(real_script(part, i)) == "vibe_run.py"
+        command = next(iter(words[i + 1:]), None)
+        if (ran or program(w) == "vibe_run.py") and command is not None and (command == "run" or ran and filled(command)):
+            return ("vibe_run.py run: it starts a Vibe that only the autopilot's loop may start. For a proof that needs a live "
+                    "Vibe, a build or change runs `autopilot.py vibe-check`")
+    if problem := assistant_problem(part.name, words):
+        return problem
     if part.name in SCHEDULERS or (part.name in ("invoke-cimmethod", "wmic") and any(w.lower() == "create" for w in words)):
         if not {"/query", "-l"} & {w.lower().replace("//", "/") for w in words}:
             return f"{part.name}: a program that Windows starts later or outside this chat runs without this guard"
@@ -1415,6 +1681,73 @@ def script_at(words):
     return k if k < len(words) else None
 
 
+def real_script(part, i):
+    """Where the script file at place `i` of the words really is, as a link or a short Windows name may give it another name. "" when
+    it is not known, or for a program that is found on PATH."""
+    if not i and not re.search(r"[\\/~]", part.words[0]):
+        return ""
+    full = whole_path(part.words[i], part.here)
+    return (full and real_path(full) or "").replace("\\", "/")
+
+
+def run_modules(part):
+    """Each module that a python runs with `-m`, also behind a program that starts it (`uv run python -m x`), as (the place of
+    its name among the words, the names it goes by, its file). The names: the last part of the module's name, and that of the
+    file it really is (a link). The file as (by its name, real), or () when the guard does not find it. Behind a module that
+    runs another one (MODULE_RUNNERS) also each module and `.py` file further on: the guard does not know which of its options
+    take a value."""
+    words = part.words
+    if not words or part.name in TEXT_ONLY and part.known:
+        return
+
+    def found(at, path, name):
+        full = whole_path(path, part.here)
+        if not (full and os.path.isfile(full)):
+            return at, {name}, ()
+        files = (full_path(path, part.here), (real_path(full) or "").replace("\\", "/"))
+        return at, {name, program(files[1]).removesuffix(".py")}, files
+
+    def module(at, name):
+        return found(at, name.replace(".", "/") + ".py", name.split(".")[-1].lower())
+
+    # each word that may be the python: `uv run --python python3.12 python -m x`
+    starts_at = [i for i, w in enumerate(words) if PYTHONS.fullmatch(program(w)) or program(w) == "coverage"]
+    for start in starts_at:
+        runner = program(words[start])
+        if runner == "coverage":
+            break
+        k, name = python_module(runner, words[start + 1:])
+        if name is not None:
+            start += 1 + k
+            yield module(start, name)
+            runner = name.lower()
+            break
+    else:
+        # `uv run -m x`: its `-m` takes no value, so the module may be any later word that is no option
+        at = next((i for i, w in enumerate(words) if w == "--module" or UV_MODULE_FLAG.fullmatch(w)), None)
+        if at is None or not any(program(w) == "uv" for w in words[:at]) or any(w.lower().endswith(".py") for w in words[:at]):
+            return
+        later = [i for i in range(at + 1, len(words)) if not words[i].startswith("-")]
+        for i in later:
+            yield module(i, words[i])
+        start = next((i for i in later if words[i].lower() in MODULE_RUNNERS), None)
+        if start is None:
+            return
+        runner = words[start].lower()
+    if runner not in MODULE_RUNNERS:
+        return
+    if runner == "runpy" and start + 1 < len(words):
+        yield module(start + 1, words[start + 1])
+    for i in range(start + 1, len(words)):
+        flag = MODULE_FLAG.fullmatch(words[i])
+        if words[i] in ("-m", "--module") and i + 1 < len(words):
+            yield module(i + 1, words[i + 1])
+        elif flag and flag[1]:
+            yield module(i, flag[1])
+        elif words[i].lower().endswith(".py"):
+            yield found(i, words[i], program(words[i]).removesuffix(".py"))
+
+
 def own_home(part):
     """True for a run with a throwaway autopilot folder, as in a test of the autopilot itself."""
     home = next((w.split("=", 1)[1] for w in part.before if w.startswith("RS_AUTOPILOT_HOME=")), "")
@@ -1425,11 +1758,16 @@ def add_file_problem(part, chat):
     """Only a build or change chat runs add_file.py, and only for its own item: the script takes the repo and the
     branches other items hold from the item folder it is given."""
     w = part.words
-    i = script_at(w) if w else None
-    if i is None or program(w[i]) != "add_file.py":
-        return None
-    script = full_path(w[i], part.here)  # another repo's own add_file.py is none of this
-    if script and not script.replace("\\", "/").endswith("/" + ADD_FILE):
+    module = next(((at, files) for at, names, files in run_modules(part) if "add_file" in names), None)
+    if module:
+        i, files = module
+    else:
+        i = script_at(w) if w else None
+        if i is None or "add_file.py" not in (program(w[i]), program(real_script(part, i))):
+            return None
+        files = (full_path(w[i], part.here), real_script(part, i))
+    # another repo's own add_file.py is none of this
+    if files and files[0] and not any(p.replace("\\", "/").endswith("/" + ADD_FILE) for p in files):
         return None
     if chat.stage not in ADD_FILE_STAGES:
         return "add_file.py: only a build or change chat adds a file to a worktree"
@@ -1569,8 +1907,8 @@ def shell_write_problem(part, chat):
     for target in write_targets(part):
         if filled(target) or target.lower() in ("/dev/null", "nul", "/dev/stdout", "/dev/stderr"):
             continue  # a variable it cannot read, or no file
-        path = full_path(target, part.here)
-        if path and any(inside(path, folder) for folder in protected):
+        path = whole_path(target, part.here)
+        if path and may_be_in(path, protected):
             hint = ADD_FILE_HINT.format(script=f"{RS_ROOT}/{ADD_FILE}".replace("\\", "/"), dir=chat.shown_dir)
             return SHELL_COPY + (hint if chat.stage in ADD_FILE_STAGES else "")
     return None
@@ -1635,7 +1973,8 @@ def builder_problem(command, powershell=False, cwd=None):
         git = part.at("git")
         if part.at("gh") is not None or (git and git_parts(git)[1] == "push"):
             return "this run may not push or call `gh`: the loop pushes the branch and opens the PR. Commit and go on."
-        if problem := part.problem or git_problem(part) or gh_problem(part) or web_problem(part) or autopilot_problem(part):
+        if problem := part.problem or marks_problem(part) or git_problem(part) or gh_problem(part) or web_problem(part) or \
+                autopilot_problem(part):
             return problem
     return None
 
@@ -1651,7 +1990,7 @@ def check(tool, ti, item_dir, cwd=None, stage=None):
         return command_problem(command, tool == "PowerShell", chat)
     if tool in ("Write", "Edit", "NotebookEdit"):
         path = os.path.join(chat.folder, os.path.expanduser(str(ti.get("file_path") or ti.get("notebook_path") or "")))
-        if stage == "ask" and not inside(path, item_dir):
+        if stage == "ask" and not surely_in(path, (item_dir,)):
             return f"the ask stage writes only in {chat.shown_dir}: put what you found in answer.md there"
         if guard_file(path, chat):
             return GUARD_OFF.format(what=f"a change of {path}")

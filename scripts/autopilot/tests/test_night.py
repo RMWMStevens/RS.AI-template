@@ -1,5 +1,7 @@
 """Tests of the answers the loop gives at night (docs/autopilot.md → Questions and notes), of the title it gives a PR and of
 `unhold`. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
@@ -265,7 +267,7 @@ class TitleTests(Loop):
         s = self.state()
         ap.set_title(s, self.item, self.pr("wip"))
         ap.set_title(s, self.item, self.pr("A title I typed later"))
-        self.assertEqual(self.gh, [["gh", "pr", "edit", PR, "--title", "Show the total"]])
+        self.assertEqual(self.gh, [["gh", "api", "-X", "PATCH", "repos/o/r/pulls/7", "-f", "title=Show the total"]])
 
     def test_a_title_i_typed_stays_after_a_change_of_that_pr(self):
         ap.set_title(self.state(), self.item, self.pr("wip"))
@@ -278,7 +280,7 @@ class TitleTests(Loop):
         ap.set_title(s, self.item, self.pr("Show the total"))
         ap.ask_title(self.item, {"title": "Show the total with VAT\nmore"})
         ap.set_title(s, self.item, self.pr("Show the total"))
-        self.assertEqual([a[-1] for a in self.gh], ["Show the total with VAT"])
+        self.assertEqual([a[-1] for a in self.gh], ["title=Show the total with VAT"])
 
     def test_a_pr_of_another_account_or_in_a_repo_that_is_not_mine_keeps_its_title(self):
         ap.set_title(self.state(), self.item, self.pr("theirs", login="someone"))

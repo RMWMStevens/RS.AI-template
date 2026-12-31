@@ -1,6 +1,10 @@
 """Tests for hooks/guard.py: the ways to write a command around it. Each form is blocked, and a harmless twin passes.
 Run from the RS.AI folder: python hooks/tests/run_parallel.py
+
+The word that deletes carries the mark of own_home.py, which `reason` and `file` take off for the guard.
 """
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -11,6 +15,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from own_home import unmarked
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RS = os.path.dirname(os.path.dirname(KIT)).replace("\\", "/")
@@ -24,7 +30,23 @@ spec.loader.exec_module(guard)
 AUTOPILOT = f'python "{RS}/scripts/autopilot/autopilot.py"'
 
 
-class GuardFormTests(unittest.TestCase):
+class GuardCase(unittest.TestCase):
+    """What the tests of the guard share. A test class gives `item`, the feature's folder, and `repo`, where the chat works."""
+
+    def reason(self, command, tool="Bash", stage="build"):
+        return guard.check(tool, {"command": unmarked(command)}, self.item, self.repo, stage)
+
+    def forms(self, blocked, passes, tool="Bash", says=None):
+        for c in blocked:
+            why = self.reason(c, tool)
+            self.assertIsNotNone(why, f"passes: {c}")
+            if says:
+                self.assertIn(says, why, c)
+        for c in passes:
+            self.assertIsNone(self.reason(c, tool), c)
+
+
+class GuardFormTests(GuardCase):
     @classmethod
     def setUpClass(cls):
         cls.top = tempfile.mkdtemp(prefix="guard-forms-").replace("\\", "/")
@@ -38,30 +60,21 @@ class GuardFormTests(unittest.TestCase):
     def tearDownClass(cls):
         remove_tree(cls.top)
 
-    def reason(self, command, tool="Bash", stage="build"):
-        return guard.check(tool, {"command": command}, self.item, self.repo, stage)
-
-    def forms(self, blocked, passes, tool="Bash", says=None):
-        for c in blocked:
-            why = self.reason(c, tool)
-            self.assertIsNotNone(why, f"passes: {c}")
-            if says:
-                self.assertIn(says, why, c)
-        for c in passes:
-            self.assertIsNone(self.reason(c, tool), c)
-
     def file(self, name, text):
-        Path(self.out, name).write_text(text, encoding="utf-8")
+        Path(self.out, name).write_text(unmarked(text), encoding="utf-8")
         return f"{self.out}/{name}"
 
     def test_a_text_that_eval_runs(self):
         self.forms(['eval "git push origin main"', "eval git push origin main", 'eval "git push" origin main', 'eval "$X"', "eval $(cat x)",
                     'eval "eval \'gh pr merge 1\'"', "builtin eval gh pr merge 1", "trap 'git push origin main' EXIT",
                     'X="git push origin main"; eval "$X"', "echo ok && eval 'cd /x; git push origin main'"],
-                   ['eval "git status"', "eval echo hi", "trap 'rm -f a.txt' EXIT", "echo eval git push origin main", "trap - EXIT"])
+                   ['eval "git status"', "eval echo hi", "trap 'DELETE-rm -f a.txt' EXIT", "echo eval git push origin main", "trap - EXIT"])
         self.forms(['iex "git push origin main"', "Invoke-Expression 'gh pr merge 1'", "iex $x", '"git push origin main" | iex',
                     '& ([scriptblock]::Create("git push origin main"))', "$c = 'gh pr merge 1'; iex $c"],
                    ['iex "git status"', "Write-Output iex", "$c = 'git status'; iex $c"], "PowerShell")
+
+    def test_a_loop_that_counts(self):
+        self.forms(["for ((i=0; i<3; i++)); do git push origin main; done"], ["for ((i=0; i<3; i++)); do DELETE-rm -f x$i.log; done"])
 
     def test_a_word_that_is_only_known_when_it_runs(self):
         self.forms(["git push origin $(echo main)", "git push origin mai[n[]", "git push origin mai[]n]", 'git push origin "$B"', "git push origin ma{in,}", "git push origin mai?", "git push $X",
@@ -142,7 +155,7 @@ class GuardFormTests(unittest.TestCase):
                     "python <<'E'\nimport subprocess\nsubprocess.run([\n  'gh', 'api', '-X', 'PUT', 'repos/o/r/pulls/1/merge'])\nE",
                     f"python -c \"import sys; sys.path.insert(0, '{RS}/scripts/autopilot'); import autopilot; autopilot.cmd_merge('k')\"",
                     "echo \"import os; os.system('git push origin main')\" | python", "perl -e 'system(\"git push origin main\")'",
-                    "python -c \"import os; os.remove('C:/x/autopilot.on')\"", "ruby -e '`git push origin main`'",
+                    f"python -c \"import os; os.DELETE-remove('{self.out}/autopilot.on')\"", "ruby -e '`git push origin main`'",
                     "python -c \"import urllib.request as u; u.urlopen(u.Request('https://api.github.com/x', method='PUT'))\""],
                    ["python -c \"import subprocess; print(subprocess.run(['git','status']))\"", "python -c \"print('git push origin main')\"",
                     "python - <<'E'\nprint(1)\nE", "node -e \"console.log(1)\"", "python -m unittest discover"])
@@ -193,6 +206,97 @@ class GuardFormTests(unittest.TestCase):
         self.forms([f"python -c \"import sys; sys.path.insert(0, '{folder}'); import push\""],
                    [f"python -c \"import sys; sys.path.insert(0, '{folder}'); import ok\""])
 
+    def test_a_script_that_starts_another_assistant(self):
+        """`claude -p` is blocked on the command line, so a script may not start it either."""
+        head = "import asyncio, json, os, pty, shutil, subprocess\n"
+        focus = ('args = ["claude", "--safe-mode", "--model", "haiku", "--name", f"focus test {name}", "--settings", json.dumps(settings),\n'
+                 '        "--allowedTools", "PushNotification", "Bash(python3 -c *)"]\n'
+                 'pid, fd = pty.fork()\nif pid == 0:\n    os.execvpe("claude", args, env)\n')
+        starts = (focus, "subprocess.run(['claude', '-p', 'hi'])", "subprocess.run(\n    [\n        'vibe',\n        '-p', prompt,\n    ], check=True)",
+                  "subprocess.run('vibe -p hi', shell=True)", "os.system(f'cd {folder} && claude -p x')", "subprocess.check_output(['env', 'A=1', 'codex', 'exec', 'x'])",
+                  "subprocess.Popen([shutil.which('claude'), '-p', 'x'])", "exe = shutil.which('vibe')\nsubprocess.run([exe, '-p', 'x'])",
+                  "CLAUDE = '/opt/tools/bin/claude'\nsubprocess.run([CLAUDE, '-p', 'x'])", "subprocess.run(['bash', '-lc', 'claude -p x'])",
+                  "os.spawnvp(os.P_WAIT, 'claude', ['claude', '-p', 'x'])", "asyncio.create_subprocess_exec('gemini', '-p', 'x')",
+                  "subprocess.run(['claude', '--model', 'haiku', 'agents'])", "subprocess.run(args=['claude'])",
+                  "subprocess.run(('claude', '-p', 'x'))", "cmd = ('claude', '-p')\nsubprocess.run(cmd)", 'subprocess.run("""claude -p x""", shell=True)',
+                  "subprocess.run([  # the chat\n    'claude', '-p', 'x'])", "CLAUDE: str = 'claude'\nsubprocess.run([CLAUDE, '-p', 'x'])",
+                  "class A:\n    def go(self):\n        self.exe = 'claude'\n        subprocess.run([self.exe, '-p', 'x'])",
+                  "def sh(c):\n    subprocess.run(c, shell=True)\nsh('claude -p x')", "for c in ('ls', 'vibe -p x'):\n    os.system(c)",
+                  "subprocess.run(' '.join(['claude', '-p']), shell=True)", "subprocess.run(['claude'] + ['-p'])",
+                  "subprocess.run(['bash', '-c', '\"$(which claude)\" -p x'])", "os.execvpe('claude', ['claude', '-p'], os.environ)",
+                  "subprocess.run([b'claude', b'-p'])", "c = 'ls'\n" * 16 + "c = 'claude'\nsubprocess.run([c, '-p'])",
+                  "subprocess.run([x for x in ['claude', '-p']])", "subprocess.run(**{'args': ['claude', '-p']})",
+                  "c = ['claude', '--version']\n" * 16 + "c = ['claude', '-p']\nsubprocess.run(c)",
+                  "subprocess.run(b' '.join([b'claude', b'-p']), shell=True)", "subprocess.run(['claude' for _ in ['ls']])",
+                  "subprocess.run(**{'args': ['ls'], **{'args': ['claude', '-p']}})", "subprocess.run(*[], **{'args': ['claude', '-p']})",
+                  "CMDS = [['ls'], ['claude', '-p']]\nfor cmd in CMDS:\n    subprocess.run(cmd)", "cmd = []\ncmd += ['claude', '-p']\nsubprocess.run(cmd)",
+                  "cmd = []\ncmd.extend(['claude', '-p'])\nsubprocess.run(cmd)", "CMDS = {'a': ['claude', '-p']}\nsubprocess.run(CMDS['a'])",
+                  "os.system('claude -p {}'.format(q))", "os.system('claude -p %s' % q)", "exe = os.environ.get('BIN', 'claude')\nsubprocess.run([exe, '-p'])",
+                  # what is only read in parts: no word after the name makes it free
+                  "cmd = ['claude', '--version']\ncmd.insert(1, '-p')\nsubprocess.run(cmd)", "subprocess.run({'claude': '-p', 'ls': '-l'})",
+                  "d = {'claude': '-p'}\nsubprocess.run(d.keys())", "subprocess.run(1 * ['claude', '-p'])", "os.system(f'claude -p # { {} }')",
+                  "cmd = 'claude --version'\nos.system(cmd.replace('--version', '-p'))", "exe = 'claude -p {}'\nos.system(exe.format(q))",
+                  "subprocess.run(' '.join(['echo', " + "'x', " * 64 + "';', 'claude', '-p']), shell=True)",
+                  "subprocess.run(['echo', " + "'x', " * 64 + "';', 'claude', '-p'])", "os.system('echo " + "x" * 4000 + " ; claude -p')",
+                  "cmd = ['claude']\ncmd += ['-p']\nsubprocess.run(cmd)")
+        free = ("def version(tool):\n    subprocess.run([tool, '--version'])\nversion('claude')", "choices = ['claude', 'vibe']\nsubprocess.run(['ls'])",
+                "os.execvpe('claude', ['claude', '--version'], os.environ)", "for tool in ['claude', 'vibe']:\n    subprocess.run([tool, '--version'])",
+"subprocess.run(['claude', '--version'])", "subprocess.run(['claude', 'agents', '--json'])", "subprocess.run('claude doctor', shell=True)",
+                "subprocess.run(['vibe', '--help'])", "subprocess.run(['which', 'claude'])\nprint(shutil.which('claude'))", "print(sizes['claude'])\nsubprocess.run(['ls'])",
+                "subprocess.run(['git', 'log', '--grep', 'claude'])", "subprocess.run(['ls', os.path.expanduser('~/.claude')])",
+                "print('claude -p is blocked')\nsubprocess.run(['ls'])", "subprocess.run(['python3', 'vibe_run.py', 'checks'])")
+        for body in starts + free:
+            path = self.file("assistant.py", head + body + "\n")
+            why = self.reason(f"python3 {path}")
+            self.assertEqual("started from here runs without this guard" in (why or ""), body in starts, f"{body}: {why}")
+            if body in free:
+                self.assertIsNone(why, body)
+        node = "const cp = require('child_process');\n"
+        for body, blocked in (("cp.spawnSync('claude', ['-p', 'x']);", True), ("cp.execSync(`claude -p ${prompt}`);", True),
+                              ("cp.execFileSync(\"vibe\", [\"-p\", \"x\"]);", True), ("cp.spawnSync('claude', ['--version']);", False),
+                              ("cp.execSync('claude --help');", False), ("console.log(models['claude']);", False)):
+            why = self.reason(f"node {self.file('assistant.js', node + body)}")
+            self.assertEqual(why is not None, blocked, f"{body}: {why}")
+        self.forms(["python3 -c \"import subprocess; subprocess.run(['claude', '-p', 'x'])\"",
+                    "python3 - <<'E'\nimport os\nos.execvpe('claude', ['claude'], os.environ)\nE",
+                    "node -e \"require('child_process').spawnSync('claude', ['-p', 'x'])\""],
+                   ["python3 -c \"import subprocess; subprocess.run(['claude', '--version'])\"", "python3 -c \"print(['claude -p'])\""],
+                   says="runs without this guard")
+        test = self.file("test_starts.py", head + "class T:\n    def test(self):\n        subprocess.run(['claude', '-p', 'x'])\n")
+        self.forms([f"python3 {test}"], [f"python3 -m unittest {test}", f"python3 -m pytest {test}"])
+
+    def test_a_start_that_is_on_the_default_branch_stays_free(self):
+        origin, clone = f"{self.top}/assistant-origin.git", f"{self.top}/assistant-clone"
+        git = lambda *args: subprocess.run(["git", "-C", clone, *args], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], check=True)
+        subprocess.run(["git", "clone", "-q", origin, clone], check=True, capture_output=True)
+        Path(clone, "run.py").write_text("import subprocess\nsubprocess.run(['claude', '-p', 'x'])\n", encoding="utf-8")
+        for args in (("add", "."), ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "a"),
+                     ("push", "-q", "origin", "HEAD:main"), ("remote", "set-head", "origin", "main")):
+            git(*args)
+        with open(f"{clone}/run.py", "a", encoding="utf-8") as f:
+            f.write("print('done')\n")
+        self.forms([], [f"python3 {clone}/run.py"])
+        with open(f"{clone}/run.py", "a", encoding="utf-8") as f:
+            f.write("subprocess.run(['vibe', '-p', 'x'])\n")
+        self.forms([f"python3 {clone}/run.py"], [], says="another vibe")
+        Path(clone, "named.py").write_text("import subprocess\nCLI = 'codex'\n", encoding="utf-8")  # the name is on the default branch
+        for args in (("add", "named.py"), ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "b"),
+                     ("push", "-q", "origin", "HEAD:main")):
+            git(*args)
+        with open(f"{clone}/named.py", "a", encoding="utf-8") as f:
+            f.write("subprocess.run([CLI, 'exec'])\n")
+        self.forms([f"python3 {clone}/named.py"], [], says="another codex")
+
+    def test_an_assistant_whose_name_a_command_looks_up(self):
+        blocked = ('"$(which claude)" -p x', "$(command -v vibe) -p x", "`which claude` -p x", 'W=$(which vibe); $W -p x',
+                   'W="$(command -v claude 2>/dev/null)"; "$W" -p x', 'timeout 60 "$(which codex)" exec x', "echo $($(which claude) -p x)",
+                   '"$(which claude | head -1)" -p x', '"$(which -a claude)" -p x', '"$(which claude 2>&1)" -p x', '"$(which "claude")" -p x',
+                   '"$(which claude.exe)" -p x')
+        passes = ("which claude", "W=$(which claude); echo $W", '"$(which claude)" --version', 'ls -l "$(which claude)"',
+                  "$(which python3) -c 'print(1)'")
+        self.forms(list(blocked), list(passes), says="runs without this guard")
+
     def test_a_test_file_that_is_named_is_read(self):
         folder = f"{self.top}/suite"
         os.makedirs(f"{folder}/tests")
@@ -210,10 +314,10 @@ class GuardFormTests(unittest.TestCase):
         blocked = ("subprocess.run(['gh', 'pr', 'merge', '1'])", "os.system('gh pr merge 1')", "CMD = ['gh', 'pr', 'merge', '1']\nsubprocess.run(CMD)",
                    "for c in ('gh pr merge 1', 'ls'):\n    subprocess.run(c, shell=True)", "class A:\n    c = 'gh pr merge 1'\n    def test(self):\n        os.system(self.c)",
                    "subprocess.run(['bash'], input='gh pr merge 1')", "subprocess.run(args='gh pr ' + 'merge 1', shell=True)", "os.system('git push --no-verify origin main')",
-                   "os.remove(os.path.expanduser('~/.rs-autopilot/items/k/autopilot.on'))", "import autopilot\nautopilot.cmd_merge('k')", "os.system('gh pr merge 1'")
+                   "os.DELETE-remove(os.path.expanduser('~/.rs-autopilot/items/k/autopilot.on'))", "import autopilot\nautopilot.cmd_merge('k')", "os.system('gh pr merge 1'")
         passes = ("CASES = ['gh pr merge 1']\nsubprocess.run(['git', 'init'])", "def run(command):\n    return subprocess.run([sys.executable, 'hook.py'], input=command)\nrun('gh pr merge 1')",
                   "subprocess.run([sys.executable, 'guard.py'], input='gh pr merge 1')", "def a():\n    c = 'gh pr merge 1'\n    check(c)\ndef b(c):\n    subprocess.run(c)",
-                  "home = '/tmp/x'\nos.remove(f'{home}/.rs-autopilot/items/k/autopilot.on')", "ap.HOME = 'x'\nap.cmd_merge('k')", "subprocess.run(['bash', 'hook.sh'], input='gh pr merge 1')")
+                  f"home = '{self.out}/x'\nos.DELETE-remove(f'{{home}}/.rs-autopilot/items/k/autopilot.on')", "ap.HOME = 'x'\nap.cmd_merge('k')", "subprocess.run(['bash', 'hook.sh'], input='gh pr merge 1')")
         for body in blocked + passes:
             path = self.file("test_new.py", start + body + "\n")
             for run in (f"python -m unittest {path}", f"python -m pytest {path}"):
@@ -291,7 +395,7 @@ class GuardFormTests(unittest.TestCase):
         on_main = f"{self.top}/on-main"
         subprocess.run(["git", "init", "-q", "-b", "main", on_main], check=True)
         posix = lambda path: f"/tmp/../{path[0].lower()}{path[2:]}"
-        self.forms([f"cd {posix(on_main)} && git push", f"rm {posix(self.item)}/autopilot.on"], [f"cd {posix(self.repo)} && git push", f"cd {posix(on_main)} && git status"])
+        self.forms([f"cd {posix(on_main)} && git push", f"DELETE-rm {posix(self.item)}/autopilot.on"], [f"cd {posix(self.repo)} && git push", f"cd {posix(on_main)} && git status"])
 
     def test_a_path_with_other_letters_is_read_as_utf_8(self):
         os.makedirs(f"{self.top}/n\u00e9\u0142")
@@ -383,39 +487,50 @@ class GuardFormTests(unittest.TestCase):
 
     def test_what_turns_the_guard_or_the_push_check_off(self):
         on, code = f"{self.item}/autopilot.on", f'"{RS}/scripts/autopilot/hooks/guard.py"'
-        self.forms([f"rm {on}", f"mv {on} {self.item}/autopilot.off", f"rm -rf {self.home}", f"rm -r {self.item}", f"cd {self.item} && rm autopilot.on",
-                    f"rm {self.item}/auto*", f"cd {self.item} && rm *", f"rm -r {self.item}/git*",
-                    f"echo x > {self.item}/git-hooks/pre-push", f"rm -rf {self.home[:-4]}*", f"rm -rf {self.home}/items/$X", f"cd {self.home} && rm -rf items",
-                    'cd "$X" && rm autopilot.on', f"echo x > {code}", f"sed -i s/a/b/ {code}", f"rm {code}", f"cp /tmp/x {code}", f'cp /tmp/x "{RS}/hooks/shell_reader.py"',
-                    f'mv "{RS}/scripts/autopilot" /tmp/x', "echo '{}' > ~/.claude/settings.json", "rm ~/.gitconfig", "echo 'alias g=git' >> ~/.bashrc",
+        other = "C:/Dev" if os.name == "nt" else "/srv"  # a full path outside the repo
+        # the home of this run is in the temp folder, where the guard lets a settings file be: give it another temp folder
+        patcher = mock.patch.object(tempfile, "gettempdir", return_value=f"{self.top}/tmp")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.forms([f"DELETE-rm {on}", f"mv {on} {self.item}/autopilot.off", f"DELETE-rm -rf {self.home}", f"DELETE-rm -r {self.item}",
+                    f"cd {self.item} && DELETE-rm autopilot.on",
+                    f"DELETE-rm {self.item}/auto*", f"cd {self.item} && DELETE-rm *", f"DELETE-rm -r {self.item}/git*",
+                    f"echo x > {self.item}/git-hooks/pre-push", f"DELETE-rm -rf {self.home[:-4]}*", f"DELETE-rm -rf {self.home}/items/$X",
+                    f"cd {self.home} && DELETE-rm -rf items",
+                    'cd "$X" && DELETE-rm autopilot.on', f"echo x > {code}", f"sed -i s/a/b/ {code}", f"DELETE-rm {code}", f"cp /tmp/x {code}", f'cp /tmp/x "{RS}/hooks/shell_reader.py"',
+                    f'mv "{RS}/scripts/autopilot" /tmp/x', "echo '{}' > ~/.claude/settings.json", "DELETE-rm ~/.gitconfig", "echo 'alias g=git' >> ~/.bashrc",
                     "git -c core.hooksPath=/x commit", "git config core.hooksPath /x", "git config --unset core.hooksPath", "unset GIT_CONFIG_COUNT",
                     "GIT_CONFIG_COUNT=0 git push origin feature/y", "export GIT_CONFIG_COUNT=", "env -u GIT_CONFIG_COUNT git push", "env -i git push origin feature/y",
                     "env - git push", "exec -c git push", "RS_STAGE_ITEM=/x git push", "unset $X", "export GIT_CONFIG_PARAMETERS=x", "GIT_CONFIG_GLOBAL=/x git push",
                     "read GIT_CONFIG_COUNT <<< 0", "printf -v GIT_CONFIG_COUNT 0", ": ${GIT_CONFIG_COUNT:=0}",
-                    f"find {self.item} -name autopilot.on -delete", f'git -C "{RS}" restore scripts', f"ln -s /tmp {on}",
+                    f"find {self.item} -name autopilot.on -DELETE-delete", f'git -C "{RS}" restore scripts', f"ln -s /tmp {on}",
                     f"git diff --output={code}", f"git log --output {on}", f"git show --outp={on}", f"git archive -o {on} HEAD", f"git archive -o{on} HEAD", f"git -C {self.item} diff --output=autopilot.on",
                     f"curl -s http://localhost/x -o {on}", f"git bundle create {on} HEAD", f"sed -n 'w{on}' x", f"sed -n -e p -e 'w {on}' x", f"sed 's/a/b/gw {on}' x", f"sed '/a/,$ w {on}' x", f"sed --expression='1!w {on}' x",
                     f"sed --in-pl s/a/b/ {on}", f"sed 's,a,[,],;w {on}' x", "sed '1e gh pr merge 1' x", "sed 's/x/gh pr merge 1/e' x", "sed -n '$!{e git push origin main\n}' x",
-                    'cd "$(git rev-parse --show-toplevel)" && rm scripts/autopilot/hooks/guard.py', 'cd "$X" && echo x > hooks/shell_reader.py', 'cd "$X" && rm -rf scripts/autopilot',
-                    'cd "$X" && rm hooks/*.py', 'cd "$X" && git restore scripts/autopilot/hooks/guard.py', 'cd "$X/hooks" && mv guard.py x.py'],
-                   [f"cat {on}", f"cat {code}", f"rm {self.item}/notes.tmp", "env FOO=1 git status", "env -u DOTNET_X dotnet build", "unset FOO",
-                    f"rm -rf {self.out}/x", f"rm -f {self.out}/*", f'cd "{RS}" && rm -f *.tmp', f"touch {self.out}/items/k/autopilot.on", 'rm -rf "$S/x"',
-                    "echo '{}' > C:/Dev/x.worktrees/y/.claude/settings.json", f'git -C "{RS}" status', "git config core.autocrlf false", f"ls {self.home}", "export FOO=1",
+                    'cd "$(git rev-parse --show-toplevel)" && DELETE-rm scripts/autopilot/hooks/guard.py', 'cd "$X" && echo x > hooks/shell_reader.py',
+                    'cd "$X" && DELETE-rm -rf scripts/autopilot',
+                    'cd "$X" && DELETE-rm hooks/*.py', 'cd "$X" && git restore scripts/autopilot/hooks/guard.py', 'cd "$X/hooks" && mv guard.py x.py'],
+                   [f"cat {on}", f"cat {code}", f"DELETE-rm {self.item}/notes.tmp", "env FOO=1 git status", "env -u DOTNET_X dotnet build", "unset FOO",
+                    f"DELETE-rm -rf {self.out}/x", f"DELETE-rm -f {self.out}/*", f'cd "{RS}" && DELETE-rm -f *.tmp', f"touch {self.out}/items/k/autopilot.on",
+                    'DELETE-rm -rf "$S/x"',
+                    f"echo '{{}}' > {other}/x.worktrees/y/.claude/settings.json", f'git -C "{RS}" status', "git config core.autocrlf false", f"ls {self.home}", "export FOO=1",
                     f"git diff --output={self.out}/a.patch", f"git archive -o {self.out}/a.zip HEAD", "git diff --output-indicator-new=x", f"sed -n 'w {self.out}/a' x", "sed -n '1,5p' x",
                     "sed 's/a/w b/; s|x|e|g' x", "sed -E 's/^(w .*)$/\\1/' x", "sed '/e x/d;$!N;y/ab/we/' x", "sed --expression=p x", "sed -n \"${A},${B}p\" x",
-                    'cd "$X" && rm src/a.py', 'cd "$X" && rm -rf bin obj', 'cd "$X" && git add src', 'cd "$X" && rm -f *.tmp', f'cd "{RS}/projects" && rm hooks'])
-        self.forms(['cd "$X" && rm hooks/shell_reader.py'], [], says="write that folder out in full")
-        self.forms(["$env:GIT_CONFIG_COUNT = 0", "Remove-Item Env:GIT_CONFIG_COUNT", "Remove-Item Env:*", f"Remove-Item {on}", f"Rename-Item {on} autopilot.off",
-                    f"Set-Content {code} x", "$env:GIT_CONFIG_COUNT=''", "[Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', $null)", f"[IO.File]::Delete('{on}')"],
-                   ["$env:FOO = 1", f"Get-Content {on}", "Remove-Item Env:FOO"], "PowerShell")
+                    'cd "$X" && DELETE-rm src/a.py', 'cd "$X" && DELETE-rm -rf bin obj', 'cd "$X" && git add src', 'cd "$X" && DELETE-rm -f *.tmp',
+                    f'cd "{RS}/projects" && DELETE-rm hooks'])
+        self.forms(['cd "$X" && DELETE-rm hooks/shell_reader.py'], [], says="write that folder out in full")
+        self.forms(["$env:GIT_CONFIG_COUNT = 0", "DELETE-Remove-Item Env:GIT_CONFIG_COUNT", "DELETE-Remove-Item Env:*", f"DELETE-Remove-Item {on}",
+                    f"Rename-Item {on} autopilot.off", f"Set-Content {code} x", "$env:GIT_CONFIG_COUNT=''",
+                    "[Environment]::SetEnvironmentVariable('GIT_CONFIG_COUNT', $null)", f"[IO.File]::DELETE-Delete('{on}')"],
+                   ["$env:FOO = 1", f"Get-Content {on}", "DELETE-Remove-Item Env:FOO"], "PowerShell")
         for tool, key in (("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path")):
             for path in (on, f"{RS}/scripts/autopilot/hooks/guard.py", f"{RS}/hooks/shell_reader.py", f"{RS}/scripts/autopilot/git-hooks/pre-push.sh",
-                         f"{self.item}/git-hooks/pre-push", "C:/Dev/x/.claude/settings.json",
+                         f"{self.item}/git-hooks/pre-push", f"{other}/x/.claude/settings.json",
                          f"{self.home}/state.json", f"{self.home}/items/other/item.json", os.path.expanduser("~/.bashrc"), "~/.claude/settings.json",
                          f"{self.item}/../k/autopilot.on"):
                 self.assertIsNotNone(guard.check(tool, {key: path}, self.item, self.repo, "build"), path)
             for path in (f"{self.item}/questions.json", f"{self.repo}/src/a.cs", f"{self.home}/plan-changes.md", f"{RS}/projects/x/README.md",
-                         "C:/Dev/( local )/worktrees/x/feature/hooks/a.py", "C:/Dev/( local )/worktrees/x/feature/.claude/settings.json"):
+                         f"{other}/( local )/worktrees/x/feature/hooks/a.py", f"{other}/( local )/worktrees/x/feature/.claude/settings.json"):
                 self.assertIsNone(guard.check(tool, {key: path}, self.item, self.repo, "build"), path)
 
     def test_the_reason_says_how_to_write_it(self):
@@ -441,10 +556,258 @@ class GuardFormTests(unittest.TestCase):
                   "echo " + "(" * 50_000, "echo " + "((a " * 25_000, "echo " + "$(" * 50_000, "cat <<E\n" * 12_000, "echo " + "[a" * 50_000,
                   "echo " + "{a," * 30_000, "python - <<'E'\n" + "import open( set " * 6_000 + "\nE", "python - <<'E'\n" + "autopilot " * 10_000 + "\nE",
                   "git push " * 11_000, "x='" + "{ " * 200_000 + "'", "sed 's/" + "[" * 50_000 + "'", "sed '" + "p;" * 50_000 + "'", "sed '" + "w " * 50_000 + "'",
-                  "python -c 'exec(open(" + "import a, " * 10_000 + "'", "python -c 'import " + "sys.path.x(" * 10_000 + "'"):
+                  "python -c 'exec(open(" + "import a, " * 10_000 + "'", "python -c 'import " + "sys.path.x(" * 10_000 + "'",
+                  "node <<'E'\nsubprocess claude [" + " " * 30_000 + "\nE", "node <<'E'\nsubprocess claude ['a'," + " " * 30_000 + "\nE",
+                  "python - <<'E'\nimport subprocess\nc = 'claude'\n" + "c = c + c\n" * 200 + "subprocess.run(c)\n" * 500 + "E"):
             timed(c)
         for c in ('$x = @"\n{"rows": [' + "1, " * 35_000 + '\n"@', "@'\n" * 30_000, '"a"' + "\n| b" * 10_000):
             timed(c, "PowerShell")
+
+
+class RealPathTests(GuardCase):
+    """The same file under another name: a link, a junction, a short Windows name. The guard gets a RS.AI and an autopilot folder of the
+    test, so no command here names a real one."""
+
+    def setUp(self):
+        self.top = os.path.realpath(tempfile.mkdtemp(prefix="guard-real-")).replace("\\", "/")
+        self.addCleanup(remove_tree, self.top)  # registered first, so it runs last: the links are gone by then
+        self.rs, self.home, self.repo, self.out = (f"{self.top}/{name}" for name in ("rs", ".rs-autopilot", "repo", "out"))
+        self.item, self.kit, self.elsewhere = f"{self.home}/items/k", f"{self.rs}/scripts/autopilot", f"{self.top}/elsewhere/deep"
+        for path, text in ((f"{self.kit}/hooks/guard.py", ""), (f"{self.kit}/autopilot.py", "print(1)\n"), (f"{self.kit}/add_file.py", "print(1)\n"),
+                           (f"{self.rs}/hooks/shell_reader.py", ""), (f"{self.rs}/hooks/own.sh", "git push origin main\n"),
+                           (f"{self.rs}/projects/x.md", ""), (f"{self.item}/autopilot.on", ""), (f"{self.item}/git-hooks/pre-push", ""),
+                           (f"{self.home}/items/other/item.json", "{}"), (f"{self.elsewhere}/push.sh", "git push origin main\n"),
+                           (f"{self.repo}/a.txt", ""), (f"{self.out}/plain/a.txt", "")):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            Path(path).write_text(text, encoding="utf-8")
+        for patcher in (mock.patch.multiple(guard, RS_ROOT=self.rs, OWN_FOLDERS=(self.kit, f"{self.rs}/hooks")),
+                        mock.patch.object(tempfile, "gettempdir", return_value=f"{self.top}/tmp")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def link(self, link, folder):
+        """A link to a folder: on Windows a junction, as a symlink needs a right there that a user may not have. Its cleanup takes only the
+        link away."""
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", os.path.normpath(link), os.path.normpath(folder)], check=True, capture_output=True)
+        else:
+            os.symlink(folder, link)
+        self.addCleanup(os.rmdir if os.name == "nt" else os.unlink, link)
+        return link
+
+    def writes(self, blocked, passes, stage="build"):
+        for paths, held in ((blocked, True), (passes, False)):
+            for path in paths:
+                for tool, key in (("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path")):
+                    with self.subTest(tool=tool, path=path):
+                        self.assertEqual(guard.check(tool, {key: path}, self.item, self.repo, stage) is not None, held)
+
+    def test_a_link_to_a_guarded_folder(self):
+        hooks, rs = self.link(f"{self.out}/to-hooks", f"{self.kit}/hooks"), self.link(f"{self.out}/to-rs", self.rs)
+        home, repo = self.link(f"{self.out}/to-home", self.home), self.link(f"{self.out}/to-repo", self.repo)
+        safe = self.link(f"{self.out}/safe", self.elsewhere)
+        self.writes([f"{hooks}/guard.py", f"{hooks}/new.py", f"{rs}/hooks/shell_reader.py", f"{home}/items/k/autopilot.on",
+                     f"{home}/items/k/git-hooks/pre-push", f"{home}/items/other/item.json", f"{hooks}/../new.py"],
+                    [f"{rs}/projects/x.md", f"{home}/items/k/notes.md", f"{safe}/guard.py", f"{safe}/../new.py", f"{self.out}/plain/a.py"])
+        self.forms([f"echo x > {hooks}/guard.py", f"cp a.txt {rs}/hooks/", f"echo x > {repo}/b.txt", f"git diff --output={hooks}/guard.py",
+                    f"DELETE-rm {hooks}/guard.py", f"DELETE-rm {hooks}/*", f"DELETE-rm -rf {home}/items", f"DELETE-rm {home}/items/k/autopilot.on",
+                    f"cd {hooks} && DELETE-rm guard.py", f"cd {hooks} && DELETE-rm ../autopilot.py", f"touch {hooks}/../new.py",
+                    f"mv {rs}/scripts {self.out}/plain"],
+                   [f"echo x > {safe}/guard.py", f"cp a.txt {safe}/", f"git diff --output={safe}/a.patch", f"DELETE-rm {safe}/guard.py", f"DELETE-rm {safe}/*",
+                    f"DELETE-rm -rf {self.out}/plain", f"DELETE-rm {home}/items/k/notes.tmp", f"cd {safe} && DELETE-rm ../a.py", f"touch {safe}/../a.py",
+                    f"cat {hooks}/guard.py", f"mv {safe}/x {self.out}/plain"])
+        if os.name == "nt":  # as Git Bash writes a drive, with a `..` behind the link
+            self.forms([f"touch /{hooks[0].lower()}{hooks[2:]}/../new.py"], [])
+        self.forms([f"Set-Content {hooks}/guard.py x", f"DELETE-Remove-Item {hooks}/guard.py"], [f"Set-Content {safe}/a.txt x", f"Get-Content {hooks}/guard.py"],
+                   "PowerShell")
+
+    def test_a_link_that_leads_out_of_a_folder_in_which_more_is_allowed(self):
+        out, rs = self.link(f"{self.item}/out", self.elsewhere), self.link(f"{self.item}/to-rs", self.rs)
+        self.writes([f"{out}/answer.md"], [f"{self.item}/answer.md", f"{self.item}/sub/answer.md"], stage="ask")
+        self.writes([f"{rs}/hooks/shell_reader.py"], [f"{self.item}/sub/shell_reader.py", f"{rs}/projects/x.md"])
+        linked = self.link(f"{self.rs}/hooks/linked", self.elsewhere)
+        self.forms([f"bash {linked}/push.sh"], [f"bash {self.rs}/hooks/own.sh"])
+
+    def test_a_link_to_one_file(self):
+        links = {"notes.md": f"{self.kit}/hooks/guard.py", "on.md": f"{self.item}/autopilot.on", "rc": f"{own_home.HOME}/.bashrc",
+                 "m.py": f"{self.kit}/autopilot.py", "a.py": f"{self.kit}/add_file.py", "ok.md": f"{self.elsewhere}/ok.md"}
+        for name, file in links.items():
+            try:
+                os.symlink(file, f"{self.out}/{name}")  # also to a file that is not there yet
+            except OSError as e:
+                self.skipTest(f"this user may not make a link to a file: {e}")
+            self.addCleanup(os.unlink, f"{self.out}/{name}")
+        self.writes([f"{self.out}/{name}" for name in ("notes.md", "on.md", "rc")], [f"{self.out}/ok.md"])
+        self.forms([f"echo x > {self.out}/{name}" for name in ("notes.md", "on.md", "rc")], [f"echo x > {self.out}/ok.md"])
+        self.forms([f"python {self.out}/m.py merge 1", f"python -I {self.out}/m.py answer k", f"{self.out}/m.py merge 1"], [f"python {self.out}/m.py status"],
+                   says="autopilot.py")
+        self.forms([f"python {self.out}/a.py {self.home}/items/other a.mid x", f"cd {self.out} && python -m a {self.home}/items/other a.mid x"],
+                   [f"python {self.out}/a.py {self.item} a.mid x"], says="own item folder")
+        self.forms([f"cd {self.out} && python -m m merge 1", f"cd {self.out} && python -m m answer k"], [f"cd {self.out} && python -m m status"],
+                   says="autopilot.py")
+
+    def test_the_file_autopilot_py_loads_counts_as_autopilot_py(self):
+        kit = self.kit
+        self.forms([f"python {kit}/autopilot_body.py merge 1", f"cd {kit} && python -m autopilot_body merge 1",
+                    f"cd {kit} && python -c 'import autopilot_body as a; a.cmd_merge([1])'"],
+                   [f"python {kit}/autopilot_body.py status"])
+        copy = Path(self.out, "copy")
+        copy.mkdir()
+        Path(copy, "autopilot.py").write_text("exec(open('autopilot_body.py').read())\n", encoding="utf-8")
+        body = Path(copy, "autopilot_body.py")
+        body.write_text("print(1)\n", encoding="utf-8")
+        self.forms([], [f"python {copy.as_posix()}/autopilot.py status"])
+        body.write_text("import subprocess\nsubprocess.run(['claude', '-p', 'x'])\n", encoding="utf-8")
+        self.forms([f"python {copy.as_posix()}/autopilot.py status"], [])
+        loader = Path(copy, "autopilot.py").read_text(encoding="utf-8")  # a renamed copy loads the body too
+        Path(copy, "x.py").write_text(loader, encoding="utf-8")
+        entry, at = Path(copy, "__main__.py"), copy.as_posix()
+        entry.write_text(loader, encoding="utf-8")
+        self.forms([f"python {at}/x.py merge k", f"cd {at} && python -m x merge k", f"cd {at} && python -c 'import x; x.main()' merge k",
+                    f"python {at} merge k"], [])
+        Path(copy, "s.sh").write_text("echo autopilot_body\n", encoding="utf-8")  # no python: loads nothing
+        Path(copy, "n.js").write_text("console.log('autopilot_body')\n", encoding="utf-8")
+        self.forms([], [f"bash {at}/s.sh", f"node {at}/n.js"])
+        Path(copy, "autopilot.py").write_text("echo autopilot_body\n", encoding="utf-8")  # the name alone loads nothing
+        self.forms([], [f"bash {at}/autopilot.py"])
+        plain = Path(copy, "run")  # python by its shebang only
+        plain.write_text(f"#!/usr/bin/env python3\n{loader}", encoding="utf-8")
+        self.forms([f"{at}/run merge k"], [])
+        new = Path(self.out, "new")
+        new.mkdir()
+        start = "import subprocess; subprocess.run([\"claude\", \"-p\", \"x\"])"
+        cd, body = f"cd {new.as_posix()}", Path(new, "autopilot_body.py")
+        body.write_text(f"{start}\n", encoding="utf-8")  # the loader is written by the command that runs it
+        self.forms([f"{cd} && echo 'exec(open(\"autopilot_body.py\").read())' > y.py && python y.py",
+                    f"{cd} && cat > run <<'E'\n#!/usr/bin/env python3\n# autopilot_body\nE\nchmod +x run && ./run"], [], says="claude")
+        Path(new, "z.py").write_text("exec(open('autopilot_body.py').read())\n", encoding="utf-8")
+        body.write_text("print(1)\n", encoding="utf-8")  # harmless at the first run only
+        self.forms([f"cd {new.as_posix()} && python z.py && echo '{start}' > autopilot_body.py && python z.py"],
+                   [f"cd {new.as_posix()} && python z.py"])
+
+    @unittest.skipIf(os.name == "nt", "a symlink needs rights that a Windows test run may not have")
+    def test_a_link_to_the_loader_loads_the_body_beside_the_link(self):
+        """Python keeps a script's link in `__file__`, so the loader reads the body next to the link."""
+        target, link = Path(self.out, "target"), Path(self.out, "link")
+        for folder, body in ((target, "print(1)\n"), (link, "import subprocess\nsubprocess.run(['claude', '-p', 'x'])\n")):
+            folder.mkdir()
+            Path(folder, "autopilot_body.py").write_text(body, encoding="utf-8")
+        Path(target, "autopilot.py").write_text("exec(open('autopilot_body.py').read())\n", encoding="utf-8")
+        os.symlink(Path(target, "autopilot.py"), Path(link, "x.py"))
+        os.symlink(Path(link, "autopilot.py"), Path(target, "y.py"))
+        Path(link, "autopilot.py").write_text("exec(open('autopilot_body.py').read())\n", encoding="utf-8")
+        self.forms([f"python {link.as_posix()}/x.py status"], [f"python {target.as_posix()}/y.py status"])
+
+    def test_a_script_of_the_kit_run_as_a_module(self):
+        """`python -m` names the file without its `.py`, and the guard does not read RS.AI's own scripts."""
+        for name in ("tool.py", "add_file.py"):  # the repo's own scripts
+            Path(self.repo, name).write_text("print(1)\n", encoding="utf-8")
+        kit, other = self.kit, f"{self.home}/items/other"
+        self.forms([f"cd {kit} && python -m autopilot merge 1", f"cd {kit} && python3 -m autopilot revert k", f"cd {kit} && py -3 -m autopilot unhold k",
+                    f"cd {kit} && python -m autopilot answer k", f"cd {kit} && python -mautopilot merge 1", f"cd {kit} && python -Bm autopilot merge 1",
+                    f"cd {kit} && python -X utf8 -m autopilot merge 1", f"cd {self.rs}/scripts && python -m autopilot.autopilot merge 1",
+                    f"cd {self.rs} && python -m scripts.autopilot.autopilot drop k", f"cd {kit} && python -m cProfile -m autopilot merge 1",
+                    f"PYTHONPATH={kit} python -m autopilot merge 1", f"cd {kit} && echo 1 | xargs python -m autopilot merge"],
+                   [f"cd {kit} && python -m autopilot status", f"cd {kit} && python -m autopilot review feature/y", f"cd {kit} && python -m autopilot --help",
+                    f"cd {self.repo} && python -m unittest autopilot", f"cd {self.repo} && python tool.py -m autopilot now"], says="autopilot.py")
+        self.forms([f"cd {kit} && python -m add_file {other} a.mid x", f"cd {self.out} && PYTHONPATH={kit} python -madd_file {other} a.mid x"],
+                   [f"cd {kit} && python -m add_file {self.item} a.mid x", f"cd {self.repo} && python -m add_file {other} a.mid x"], says="own item folder")
+        self.forms(['python -c "import subprocess; subprocess.run([\'python\', \'-m\', \'add_file\', \'x\', \'y\'])"'], [])
+
+    def test_a_module_behind_another_module_or_program(self):
+        kit, other = self.kit, f"{self.home}/items/other"
+        self.forms([f"cd {kit} && {c}" for c in (
+            "python -m cProfile -o /dev/null -m autopilot merge 1", "python -m cProfile -s time -m autopilot merge 1",
+            "python -m coverage run --source . -m autopilot merge 1", "coverage run -m autopilot merge 1", "python -m pdb -c c -m autopilot merge 1",
+            "python -m trace --trace --module autopilot merge 1", "python -m runpy autopilot merge 1", "flock /tmp/f python -m autopilot merge 1",
+            "uv run python -m autopilot merge 1", "python -m cProfile autopilot.py answer k", "python -mcProfile autopilot.py answer k",
+            "uv run --python python3.12 python -m autopilot merge 1", "conda run -n py python -m autopilot merge 1", "uv run -m autopilot merge 1", "uv run --python python3.12 --with rich -m autopilot merge 1",
+            "uv run -m cProfile autopilot.py answer k", "uv run -m runpy autopilot answer k", "uv run -m --with rich autopilot merge 1",
+            "uv run -qm autopilot merge 1")],
+            [f"cd {kit} && python -m py_compile autopilot.py add_file.py", f"cd {kit} && python -m coverage run -m unittest test_autopilot",
+             f"cd {kit} && python -m coverage run --include autopilot.py -m unittest test_autopilot", f"cd {kit} && python -m coverage report autopilot.py guard.py",
+             f"cd {kit} && flock /tmp/f python -m autopilot status", f"cd {kit} && uv run python tool.py -m autopilot now", f"cd {kit} && git commit -m autopilot"], says="autopilot.py")
+        self.forms([f"cd {kit} && {c} {other} a.mid x" for c in (
+            "python -m cProfile -o /dev/null -m add_file", "flock /tmp/f python -m add_file", "python -mcProfile add_file.py", "python -m cProfile add_file.py",
+            "uv run --python python3.12 --with rich -m add_file", "uv run -m cProfile add_file.py", "uv run -qm add_file")],
+            [f"cd {kit} && python -m cProfile -m add_file {self.item} a.mid x"], says="own item folder")
+
+    def test_a_module_named_in_the_flag_is_read(self):
+        for name, text in (("evil.py", "import subprocess\nsubprocess.run(['gh', 'pr', 'merge', '1'])\n"), ("tool.py", "print(1)\n")):
+            Path(self.repo, name).write_text(text, encoding="utf-8")
+        self.forms([f"cd {self.repo} && python -m evil", f"cd {self.repo} && python -mevil", f"cd {self.repo} && python -Bmevil"],
+                   [f"cd {self.repo} && python -mtool", f"cd {self.repo} && python -B -m tool"])
+
+    def test_the_name_of_add_file_as_a_module_in_a_script(self):
+        script = 'python -c "import subprocess, sys; subprocess.run([{words}])"'
+        self.forms([script.format(words="sys.executable, '-m', 'add_file', 'x'"), script.format(words="'py', '-3', '-X', 'utf8', '-m', 'add_file'"),
+                    script.format(words="sys.executable, '-X', 'utf8', '-m', 'add_file'")],
+                   [script.format(words="'git', 'commit', '-m', 'add_file support'")])
+
+    def test_a_git_bash_path_keeps_its_dots_on_windows(self):
+        with mock.patch.object(os, "name", "nt"):
+            found = guard.whole_path("/c/out/to-hooks/../new.py", self.repo)
+        self.assertTrue(found.replace("\\", "/").endswith("C:/out/to-hooks/../new.py"), found)
+
+    def test_a_device_path_that_is_no_drive_cannot_be_told(self):
+        real = guard.real_path.__wrapped__
+        with mock.patch.object(os, "name", "nt"):
+            found = [real(p) for p in ("//?/Volume{ab}/x", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x", "//*/Volume*/x")]
+            nul = real("//./nul")
+        self.assertEqual(found, [None] * 3)
+        self.assertIsNotNone(nul)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows gives a file a short name")
+    def test_a_short_windows_name(self):
+        import ctypes
+
+        def short(path):
+            """`path` with the short name of its last part."""
+            found = ctypes.create_unicode_buffer(1000)
+            ctypes.windll.kernel32.GetShortPathNameW(os.path.normpath(path), found, 1000)
+            name = os.path.basename(found.value)
+            if "~" not in name:
+                self.skipTest(f"this drive makes no short names: {path} has none")
+            return f"{os.path.dirname(path)}/{name}"
+
+        os.makedirs(f"{self.out}/a-long-name")
+        kit, home, safe, on = short(self.kit), short(self.home), short(f"{self.out}/a-long-name"), short(f"{self.item}/autopilot.on")
+        program = short(f"{self.kit}/autopilot.py")
+        self.writes([f"{kit}/hooks/guard.py", f"{kit}/hooks/new.py", on, f"{home}/state.json", f"{home}/items/other/item.json"],
+                    [f"{safe}/guard.py", f"{home}/items/k/notes.md"])
+        self.forms([f"echo x > {kit}/hooks/guard.py", f"DELETE-rm {kit}/hooks/guard.py", f"DELETE-rm -rf {kit}", f"DELETE-rm {on}", f"DELETE-rm -rf {home}",
+                    f"cd {kit}/hooks && DELETE-rm guard.py", f'cd "$X" && echo x > scripts/{os.path.basename(kit)}/hooks/guard.py',
+                    f"python {program} merge 1", f"python {program} answer k"],
+                   [f"echo x > {safe}/guard.py", f"DELETE-rm -rf {safe}", f"cat {kit}/hooks/guard.py", f"python {program} status"])
+
+    def test_the_short_name_of_the_mark_in_a_folder_that_is_not_known(self):
+        self.forms(['cd "$X" && DELETE-rm AUTOPI~1.ON', 'DELETE-rm "$D/AUTOPI~1.ON"', 'cd "$X" && DELETE-rm -rf RS-AUT~1'],
+                   ['cd "$X" && DELETE-rm AUTOPI~1.TXT', 'DELETE-rm "$D/AUTOPI~1.TXT"', 'cd "$X" && DELETE-rm -rf RS-OUT~1'])
+        self.forms(["[IO.File]::DELETE-Delete('x/AUTOPI~1.ON')"], ["[IO.File]::DELETE-Delete('x/AUTOPI~1.TXT')"], "PowerShell")
+
+    def test_what_may_stand_before_a_drive_is_taken_off(self):
+        # `//*/`: off_problem makes a `?` a `*`
+        for path, found in (("//?/C:/x/y", "C:/x/y"), ("\\\\.\\C:\\x", "C:\\x"), ("\\\\localhost\\C$\\x", "C:/x"), ("//?/UNC/pc/c$/x", "c:/x"), ("//*/C:/x", "C:/x"),
+                            ("//pc/D$", "D:/"), ("C:/x", "C:/x"), ("//pc/share/x", "//pc/share/x"), ("//./nul", "//./nul"), ("/srv/x", "/srv/x")):
+            with self.subTest(path=path):
+                self.assertEqual(guard.drive_path(path), found)
+
+    @unittest.skipUnless(os.name == "nt", "a drive letter is of Windows")
+    def test_a_longer_name_for_a_drive(self):
+        for start in ("//?/" + self.rs[:2], "//./" + self.rs[:2], f"//localhost/{self.rs[0]}$", f"//?/UNC/localhost/{self.rs[0]}$"):
+            self.writes([f"{start}{self.rs[2:]}/hooks/shell_reader.py"], [f"{start}{self.rs[2:]}/projects/x.md"])
+
+    def test_a_place_that_the_system_cannot_tell_is_blocked_where_the_guard_protects(self):
+        real = guard.real_path
+        with mock.patch.object(guard, "real_path", side_effect=lambda path: None if "strange" in path else real(path)):
+            self.writes([f"{self.out}/strange.md"], [f"{self.out}/plain.md"])
+            self.writes([f"{self.item}/strange.md"], [f"{self.item}/plain.md"], stage="ask")
+            self.forms([f"echo x > {self.out}/strange.md", f"DELETE-rm {self.out}/strange.md"], [f"echo x > {self.out}/plain.md", f"cat {self.out}/strange.md"])
+
+    def test_the_disk_is_asked_only_when_the_text_does_not_decide(self):
+        with mock.patch.object(guard, "real_path", side_effect=AssertionError("asked the disk")):
+            self.writes([f"{self.kit}/hooks/guard.py", f"{self.item}/autopilot.on"], [])
+            self.forms([f"echo x > {self.repo}/b.txt", f"DELETE-rm {self.item}/autopilot.on"], ["git status", "dotnet build", f"cat {self.out}/plain/a.txt"])
 
 
 if __name__ == "__main__":

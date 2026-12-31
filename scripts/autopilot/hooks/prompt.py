@@ -1,13 +1,14 @@
 """SessionStart hook of the autopilot (RS.AI docs/autopilot.md): `prompt.py {feature key} {stage} {autopilot home}`
-for the stage rules, with `stage` at the end for this stage's part of them, and with `mine` for my own rules.
+for the stage rules, with `stage` at the end for this stage's part of them, with `mine` for my own rules, and with
+`helper` as the SubagentStart hook.
 
 autopilot.py wires it only into the background chats it starts (`claude --bg --settings`), so no other chat runs it.
 While items/{key}/autopilot.on exists, such a chat gets the rules as context when it starts, resumes or compacts:
 ../rules/unattended.md with the feature's facts filled in (items/{key}/item.json), its "The stages" cut down to this
 stage's part, and my-rules.md from the autopilot home when it exists. They come from three hook calls, because Claude
 Code cuts each hook's context above 10,000 characters to a short preview. Once the autopilot lets go of the feature, it
-adds nothing. A subagent (its input has an `agent_id`) gets nothing either: it has its own brief and compacts on its
-own. On any error it writes a line to autopilot.log and exits 0 without output.
+adds nothing. A subagent gets `helper` when it starts (`SubagentStart`): the bans and my words, not the rules, as it has
+its own brief; its own compaction adds nothing. On any error it writes a line to autopilot.log and exits 0 without output.
 """
 import json
 import os
@@ -20,6 +21,7 @@ LIMIT = 10000  # Claude Code replaces a hook's additionalContext above this with
 STAGE_PARTS = {"design": ("design",), "build": ("build",), "change": ("build", "change"), "ask": ("ask",)}
 PART = re.compile(r"(?ms)^\*\*(\w+):\*\*.*?(?=^\*\*\w+:\*\*|^## |\Z)")
 STAGES = re.compile(r"(?ms)^## The stages\n.*?(?=^## |\Z)")
+BANS = re.compile(r"(?ms)^## Never\n.*")  # to the end of the rules: the bans, then how to wait and what another chat holds
 
 
 def read(p):
@@ -81,13 +83,36 @@ def mine(key, home):
     return text
 
 
+def helper(key, home):
+    """What a helper (subagent) of a stage chat gets as it starts, so its limits do not hang on the brief the chat writes:
+    the stage's bans, my answers, the change I asked for and the feature's brief, each word for word."""
+    if not active(key, home):
+        return None
+    item_dir = os.path.join(home, "items", key).replace("\\", "/")
+    item = json.loads(read(os.path.join(item_dir, "item.json")) or "{}")
+    with open(RULES, encoding="utf-8") as f:  # a missing rules file is an error, not a helper without bans
+        bans = BANS.search(f.read()).group(0).strip()
+    intro = (f"RS Autopilot: you help the chat that works the feature \"{item.get('title') or key}\" unattended. What follows "
+             "holds for you too, on top of your brief, and wins where they differ. Never call `AskUserQuestion`: put a question "
+             "in your report.")
+    words = (("My answers", read(os.path.join(item_dir, "words.md"))), ("The change I asked for", item.get("request")),
+             ("What I asked for", item.get("brief")))
+    text = "\n\n".join([intro, bans, *(f"## {head}\n{body.strip()}" for head, body in words if body and body.strip())])
+    if len(text) > LIMIT:
+        rest = f"\n\n[Cut here: read `{item_dir}/words.md` and `{item_dir}/item.json` in full before you start.]"
+        text = text[:LIMIT - len(rest)] + rest
+    return text
+
+
 def main():
     key, stage, home = sys.argv[1], sys.argv[2], sys.argv[3]
     data = json.loads(sys.stdin.buffer.read())
-    if data.get("agent_id"):
-        return  # a subagent's own compaction: the stage rules are its parent's
     event = data.get("hook_event_name") or "SessionStart"
-    if sys.argv[4:] == ["mine"]:
+    if data.get("agent_id") and event != "SubagentStart":
+        return  # a subagent's own compaction: the stage rules are its parent's
+    if sys.argv[4:] == ["helper"]:
+        text = helper(key, home)
+    elif sys.argv[4:] == ["mine"]:
         text = mine(key, home)
     elif sys.argv[4:] == ["stage"]:
         text = context(key, stage, home, "stage")

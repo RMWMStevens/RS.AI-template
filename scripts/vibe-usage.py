@@ -1,7 +1,7 @@
 """Count what Mistral Vibe used on this PC: tokens, cache share and list-price cost, for /rs:improve.
 
     python scripts/vibe-usage.py report --since yyyy-mm-dd [--runs DIR ...] [--device NAME --history-dir DIR]
-    python scripts/vibe-usage.py disk [--limit-bytes N]
+    python scripts/vibe-usage.py clean --before yyyy-mm-dd [--dry-run]
 
 report reads every root chat in ~/.vibe/logs/session/unified (the folder VIBE_HOME names, when set): its model and
 its total tokens from meta.json (from listing-summary.json when meta.json has none yet: a chat that stopped
@@ -29,8 +29,8 @@ With --history-dir the report's days also go to DIR/vibe-history-{device}.csv (o
 model, no project, folder or title), each day with all its chats. A new run replaces a row unless its tokens are
 lower: chat folders were deleted since.
 
-disk prints one line only when ~/.vibe/logs is larger than the limit (1 GB): Vibe keeps its logs and never prunes
-them (mistral-vibe issue 1023 showed hundreds of GB).
+clean removes the chats that ended before the day /rs:improve read them: Vibe never prunes them. It keeps those that are open and
+those of a feature the autopilot still works on. The history file keeps its rows.
 
 Tested with Vibe 3.2.7 (store format v1, export schema 1). Another format stops the script with a message.
 """
@@ -41,21 +41,28 @@ import functools
 import importlib.util
 import os
 import re
+import shutil
+import stat
 import sys
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
 SCRIPT = "vibe-usage.py"
-# Loaded by path: `python -I` gives a script no import path of its own. The same three lines are in mine-vibe-chats.py:
-# the loader cannot live in the file it loads.
-spec = importlib.util.spec_from_file_location("vibe_store", Path(__file__).with_name("vibe_store.py"))
-store = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(store)
+
+
+def load_beside(name: str):
+    """The script `name` next to this one. By its path: `python -I` gives a script no import path of its own."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+store = load_beside("vibe_store")
 fail = functools.partial(store.fail, SCRIPT)
 read_json = functools.partial(store.read_json, script=SCRIPT)
 EXPORT_SCHEMA = 1
-DISK_LIMIT_BYTES = 1024 ** 3
 # USD per million tokens: (input, cached input, output). Source: `models` of an export.json written by Vibe 3.2.7
 # (config.models.mistral-5-0-flash, read 2026-12-20); the other catalogue models read 0.0 there, so they are not listed.
 PRICES = {"mistral-5-0-flash": (0.21, 0.025, 0.60)}
@@ -340,16 +347,64 @@ def folder_size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) if path.is_dir() else path.stat().st_size
 
 
-def cmd_disk(args) -> None:
-    logs = store.VIBE_HOME / "logs"
-    if not logs.is_dir():
+def autopilot_text() -> str:
+    """The text of the autopilot's state file, which names the Vibe chats its open features go on with. "" without an autopilot."""
+    text = load_beside("chat_cleanup").autopilot_text(os.environ.get("RS_AUTOPILOT_HOME") or Path.home() / ".rs-autopilot")
+    if text is None:
+        fail("cannot read the autopilot's state.json. Nothing was removed: a chat that an open feature needs could be among them.")
+    return text
+
+
+def open_chats() -> set:
+    """The ids of the chats that are open now, by Vibe's lock files. A lock that stayed behind only keeps a chat longer."""
+    return {p.name.removesuffix(".lock.json") for p in (store.SESSIONS.parent / "active").glob("*.lock.json")}
+
+
+def remove_chat(folder: Path) -> None:
+    """Removes one chat folder. Nothing outside the chat store, and never through a link."""
+    if folder.parent != store.SESSIONS or folder.is_symlink():
+        fail(f"{folder} is no chat folder of {store.SESSIONS}. Nothing in it was removed.")
+
+    for path in folder.rglob("*"):  # Windows refuses to remove a read-only file
+        if path.is_file() and not path.is_symlink() and not os.access(path, os.W_OK):
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)
+    shutil.rmtree(folder)
+
+
+def cmd_clean(args) -> None:
+    """Removes the Vibe chats whose last change is before the day `--before`: the day they were read, so no chat goes unread.
+    A chat that is open, or that a feature of the autopilot needs, stays. Settings and the sign-in are in other folders."""
+    if not store.SESSIONS.is_dir():
+        print(f"No Vibe chats on this PC: {store.SESSIONS} does not exist.")
         return
-    parts = sorted(((folder_size(p), p.name) for p in logs.iterdir()), reverse=True)
-    total = sum(size for size, _ in parts)
-    if total > args.limit_bytes:
-        biggest = ", ".join(f"{name} {size / 1024 ** 2:,.0f} MB" for size, name in parts[:3])
-        print(f"Vibe logs are {total / 1024 ** 3:.1f} GB in {logs} (limit {args.limit_bytes / 1024 ** 3:.1f} GB). "
-              f"Biggest: {biggest}. Vibe never prunes them: ask the user before deleting old session folders.")
+    if args.before > date.today():
+        fail(f"--before {args.before} is in the future: chats that nobody read yet would go.")
+    limit = datetime.combine(args.before, datetime.min.time()).timestamp()
+    needed, still_open = autopilot_text(), open_chats()
+    chats = [p for p in store.SESSIONS.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")]
+    for folder in chats:
+        if not folder.name.startswith("child-"):
+            store.check_format(folder, SCRIPT)
+
+    def stays(folder: Path) -> bool:
+        changed = max((f.lstat().st_mtime for f in folder.rglob("*") if not f.is_dir()), default=folder.stat().st_mtime)
+        return changed >= limit or folder.name in needed or folder.name in still_open
+
+    # A root chat and its subagent chats stay or go together
+    root = {p: (listing_session(p) or {}).get("rootSessionId") or p.name if p.name.startswith("child-") else p.name for p in chats}
+    kept = {root[p] for p in chats if stays(p)}
+    old = [p for p in chats if root[p] not in kept]
+    size = sum(folder_size(p) for p in old)
+    if not args.dry_run:
+        for folder in old:
+            remove_chat(folder)
+        gone = {p.name for p in old}
+        pointers = store.SESSIONS.parent / "continue-pointers"  # which chat `vibe --continue` takes in a folder
+        for pointer in pointers.iterdir() if pointers.is_dir() else ():
+            if pointer.is_file() and pointer.read_text(encoding="utf-8", errors="replace").strip() in gone:
+                pointer.unlink()
+    print(f"{'Would remove' if args.dry_run else 'Removed'} {len(old)} Vibe chats ({size / 1024 ** 2:,.0f} MB); "
+          f"{len(chats) - len(old)} stay: changed on or after {args.before}, open, or of a feature the autopilot still works on.")
 
 
 def main() -> None:
@@ -363,9 +418,10 @@ def main() -> None:
     report.add_argument("--device", help="this PC's name, for the history file")
     report.add_argument("--history-dir", help="folder for vibe-history-{device}.csv")
     report.set_defaults(func=cmd_report)
-    disk = sub.add_parser("disk", help="one line when ~/.vibe/logs is large, else nothing")
-    disk.add_argument("--limit-bytes", type=int, default=DISK_LIMIT_BYTES)
-    disk.set_defaults(func=cmd_disk)
+    clean = sub.add_parser("clean", help="remove the Vibe chats that ended before a day")
+    clean.add_argument("--before", required=True, type=date.fromisoformat, help="yyyy-mm-dd: the day the chats were read")
+    clean.add_argument("--dry-run", action="store_true", help="only say what it would remove")
+    clean.set_defaults(func=cmd_clean)
     args = parser.parse_args()
     args.func(args)
 

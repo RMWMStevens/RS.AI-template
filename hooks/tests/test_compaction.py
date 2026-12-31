@@ -1,4 +1,6 @@
 """Runs hooks/compaction.py the way Claude Code starts it, against throwaway transcripts and a throwaway temp folder."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import importlib.util
 import io
@@ -55,11 +57,15 @@ class CompactionHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def size(self, session="s-1", **extra):
-        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": session,
-                   "transcript_path": self.transcript, **extra}
+    def size(self, session="s-1", event="PostToolBatch", **extra):
+        payload = {"hook_event_name": event, "session_id": session, "transcript_path": self.transcript,
+                   "tool_calls": [{"tool_name": "Bash", "tool_response": "x"}], **extra}
         out = self.run_hook("size", payload).stdout.strip()
-        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
+        if not out:
+            return None
+        answer = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(answer["hookEventName"], event)  # Claude Code drops an answer for another event
+        return answer["additionalContext"]
 
     def test_summary_asks_for_each_handover_part_and_the_own_compact_instructions(self):
         out = self.run_hook("summary", {"hook_event_name": "PreCompact", "trigger": "auto"}).stdout

@@ -1,10 +1,13 @@
-"""Helpers for tests that build throwaway git repos: git without its automatic maintenance, a set of repos built once
-and copied for each test, a removal that leaves nothing behind on Windows, and a loader that runs a script file as a
-module."""
+"""Helpers for tests: git without its automatic maintenance, a set of repos built once and copied for each test, a
+removal that leaves nothing behind on Windows, a wait for the sync runs a test left running, a loader that runs a
+script file as a module, and the hook commands of the settings template, run as Claude Code starts them."""
 import importlib.util
+import json
 import os
 import shutil
 import stat
+import subprocess
+import time
 from pathlib import Path
 
 
@@ -14,6 +17,27 @@ def load(name, path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+_RS_ROOT = Path(__file__).resolve().parents[2]
+
+
+def hook_shell() -> "list | None":
+    """The prefix that runs a hook command as Claude Code starts it on this platform: `sh -c` on Linux, Git's bash
+    `-c` on Windows (a bare `bash` can be WSL's, which Windows finds before PATH). None on Windows without Git's bash."""
+    if os.name != "nt":
+        return ["sh", "-c"]
+    bash = load("phone_lock_for_git_fixture", _RS_ROOT / "scripts" / "phone_lock.py").git_bash()
+    return [bash, "-c"] if bash else None
+
+
+def hook_commands(event: str, script: str) -> list:
+    """The commands under `event` of the settings template that name `script` (a file name such as "bell.sh"), with
+    {RS} filled in (setup.py fills {CLAUDE_HOME} too; no hook command names it). A python hook's command is just
+    "python"; its script sits in `args`."""
+    raw = (_RS_ROOT / "settings" / "settings.template.json").read_text(encoding="utf-8")
+    groups = json.loads(raw.replace("{RS}", _RS_ROOT.as_posix()))["hooks"][event]
+    return [hook["command"] for group in groups for hook in group["hooks"] if script in hook["command"]]
 
 
 def turn_off_git_maintenance():
@@ -31,16 +55,88 @@ def turn_off_git_maintenance():
 
 
 def remove_tree(path):
-    """Removes a folder, also the object files git makes read-only, which make `shutil.rmtree(ignore_errors=True)`
-    leave the whole folder behind on Windows. A folder that is already gone is fine; any other failure is raised."""
+    """Removes a folder, also the object files git makes read-only, which make `shutil.DELETE-rmtree(ignore_errors=True)`
+    leave the whole folder behind on Windows. A folder that is already gone is fine; any other failure is raised.
+    Changes the mode of nothing outside the folder, also not through a link."""
     def make_writable(func, target, error):
         if isinstance(error, FileNotFoundError):
             return
-        os.chmod(target, stat.S_IWRITE)
-        func(target)
+        opened = False
+        # The folder around it first (a removal needs that one's rights on Linux), but never around `path` itself
+        for name in ([] if os.fspath(target) == os.fspath(path) else [os.path.dirname(target)]) + [target]:
+            if os.path.islink(name) or os.path.isjunction(name):  # chmod would change what it points to
+                continue
+            mode = stat.S_IMODE(os.lstat(name).st_mode)
+            wanted = mode | (stat.S_IRWXU if os.path.isdir(name) else stat.S_IWRITE)
+            if wanted != mode:
+                os.chmod(name, wanted)
+                opened = True
+        if func in (os.unlink, os.rmdir):
+            func(target)
+        elif opened:  # the folder could not be read, so it is still whole
+            shutil.rmtree(target, onexc=make_writable)
+        else:
+            raise error
 
     if os.path.lexists(path):
         shutil.rmtree(path, onexc=make_writable)
+
+
+_ME_SYNC = None  # hooks/me-sync.py, loaded on first use: its own lock code, so the two cannot drift apart
+
+
+def me_sync():
+    """Returns hooks/me-sync.py as a module. A caller points its LOCK at the file to lock."""
+    global _ME_SYNC
+    if _ME_SYNC is None:
+        # me-sync.py pops RS_STAGE_ITEM at load; this process keeps its environment as it was.
+        stage_item = os.environ.pop("RS_STAGE_ITEM", None)
+        try:
+            _ME_SYNC = load("me_sync_for_lock_check", Path(__file__).resolve().parents[1] / "me-sync.py")
+        finally:
+            if stage_item is not None:
+                os.environ["RS_STAGE_ITEM"] = stage_item
+    return _ME_SYNC
+
+
+def sync_lock_held(home) -> bool:
+    """True when a sync run holds the lock of `home`: hooks/me-sync.py holds it for its whole run. The lock file stays
+    after a run, so an absent file means no run ever took it (the exists() check comes first, because `take_lock`
+    makes the folder). Uses me-sync.py's own `run_in_progress` with its LOCK pointed at `home`, so a change to the
+    lock in me-sync.py cannot make this report "free" while a run is busy."""
+    sync = me_sync()
+    sync.LOCK = Path(home) / ".rs-ai" / "me-sync.lock"
+    return sync.LOCK.exists() and sync.run_in_progress()
+
+
+def wait_for_sync(home, settle: float = 1.0, budget: float = 70.0) -> None:
+    """Waits until no sync run of `home` is running or about to start: the lock must have been free for `settle`
+    seconds without interruption, so a run still starting or waiting for the lock (me-sync.py polls it every 0.1 s) is
+    seen. Gives up after `budget` seconds, above the 60 s a run waits for the lock. Use before `remove_tree`: a run
+    that outlives its test keeps writing into the test's folder (marks in `.rs-ai`, and `take_lock` makes the folders
+    again with `mkdir`), which fails the removal with "directory not empty"."""
+    deadline = time.monotonic() + budget
+    free_since = None
+    while time.monotonic() < deadline:
+        if sync_lock_held(home):
+            free_since = None
+        elif free_since is None:
+            free_since = time.monotonic()
+        elif time.monotonic() - free_since >= settle:
+            return
+        time.sleep(0.05)
+
+
+def wait_for_processes(processes, budget: float = 70.0) -> None:
+    """Waits for the processes a test left running, before its folder goes: they outlive the test on purpose and keep
+    writing into it, which fails the removal with "directory not empty". Gives up after `budget` seconds, above the
+    60 s a run waits for the lock or the network; what is still running then is named by the removal that follows."""
+    deadline = time.monotonic() + budget
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            break  # still running at the deadline: the removal below says what is in the way
 
 
 # The files in which git keeps an absolute path that it reads back: remote URLs (`config`), the links between a repo and

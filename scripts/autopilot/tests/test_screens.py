@@ -1,5 +1,7 @@
 """Tests of the mockup check for screens (screens.py) and the places that call it: the guard, the merge check, the
 design end, the review brief and the limits of a question that waits for a device."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import importlib.util
 import io
@@ -253,6 +255,14 @@ class MergeTests(unittest.TestCase):
                                           screens_refusal=lambda *a: "no pictures"):
             self.assertIn("no pictures", ap.merge_check({}, item, pr))
             self.assertNotIn("no pictures", ap.merge_check({}, item, pr, said_yes=True))
+            records = Path(ap.vibe_checks().path(ap.HOME, "k"))
+            records.parent.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(records.unlink)
+            records.write_text(json.dumps({"runs": [{"name": "live", "refused": "no"}]}), encoding="utf-8")
+            held = " ".join(ap.merge_check({}, item, pr))
+            self.assertIn("no good run of the Vibe check `live`", held)
+            self.assertIn("vibe-check --name {name} --prompt-file {file}", held)
+            self.assertNotIn("Vibe check", " ".join(ap.merge_check({}, item, pr, said_yes=True)))
 
 
 class DesignNoteTests(unittest.TestCase):
@@ -309,22 +319,24 @@ class BriefTests(Repo):
     def test_the_brief_lists_the_pairs(self):
         item = {"key": "screens-brief", "note": None}
         v = {"worktree": str(self.repo), "branch": "b", "base": "main", "pr": None}
+        head = head_of(self.repo)  # a real commit: the brief lists the range's files with git
         folder = Path(ap.item_file(item["key"], ""))
         folder.mkdir(parents=True, exist_ok=True)
         self.addCleanup(remove_tree, folder)
+        mockup = (self.tmp / "import.png").as_posix()  # a full path
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "screens": [
-            {"name": "Import", "mockup": "C:/m/import.png", "built": "built.png", "verdict": "matches"}]}), encoding="utf-8")
-        brief = ap.review_brief(item, v, 1, "a" * 40)
-        self.assertIn("mockup `C:/m/import.png`", brief)
+            {"name": "Import", "mockup": mockup, "built": "built.png", "verdict": "matches"}]}), encoding="utf-8")
+        brief = ap.review_brief(item, v, 1, head)
+        self.assertIn(f"mockup `{mockup}`", brief)
         self.assertIn(f"built `{(folder / 'built.png').as_posix()}`", brief)
         self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
         self.assertNotIn("identical:", brief)
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "screens": [
             {"name": "Import", "mockup": "m.png", "built": "built.png", "verdict": "matches",
              "identical": "two real screenshots"}]}), encoding="utf-8")
-        self.assertIn("differences: none; identical: two real screenshots", ap.review_brief(item, v, 1, "a" * 40))
+        self.assertIn("differences: none; identical: two real screenshots", ap.review_brief(item, v, 1, head))
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "noChange": "only words"}), encoding="utf-8")
-        brief = ap.review_brief(item, v, 1, "a" * 40)
+        brief = ap.review_brief(item, v, 1, head)
         self.assertIn('nobody sees a difference: "only words"', brief)
         self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
 

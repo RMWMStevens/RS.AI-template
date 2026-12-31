@@ -1,4 +1,6 @@
 """progress.py: the day files and the Progress page, with made-up GitHub answers, state and feature lists."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import shutil

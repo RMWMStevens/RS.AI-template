@@ -1,5 +1,8 @@
 """Tests of scripts/run_tree.py, and that the callers that run git and claude end a hanging child with its parent."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -66,6 +69,7 @@ class RunTreeTests(unittest.TestCase):
     def test_a_timeout_ends_the_child_too_and_keeps_what_it_printed(self):
         self.assert_gone(self.times_out(lambda: self.tree.run_tree([sys.executable, "-c", PARENT], TIMEOUT, text=True)))
 
+    @unittest.skipUnless(os.name == "nt", "taskkill is a program of Windows")
     def test_a_timeout_ends_the_program_when_taskkill_fails_is_missing_or_hangs(self):
         for name, effect in (("fails", lambda args, **kw: subprocess.CompletedProcess(args, 1)),
                              ("missing", FileNotFoundError("taskkill")), ("hangs", subprocess.TimeoutExpired("taskkill", 10))):
@@ -82,7 +86,10 @@ class RunTreeTests(unittest.TestCase):
                 self.tree.run_tree([sys.executable, "-c", ORPHAN, str(file)], TIMEOUT)
             pid = file.read_text()
         self.end_later(pid)
-        self.assertTrue(ap.pid_alive(pid), "the call waited until the child ended")
+        if os.name == "nt":
+            self.assertTrue(ap.pid_alive(pid), "the call waited until the child ended")
+        else:  # it is still in the program's process group, which ends as a whole
+            self.assert_gone(pid)
 
     def test_a_git_that_hangs_in_a_child_ends_with_that_child(self):
         self.assert_gone(self.times_out(lambda: ap.run(["git", "-c", f'alias.hang=!"{PYTHON}" -c "{HANG}"', "hang"], TIMEOUT)))

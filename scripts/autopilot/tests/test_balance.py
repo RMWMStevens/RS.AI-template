@@ -1,6 +1,8 @@
 """Tests of the balancing of builds between Vibe and Claude: a build or change that would go to Vibe starts on Claude while
 Vibe's plan is far ahead of its window and the account is under its weekly target. Chats, the Vibe build and the read of
 Vibe's plan are faked; every number is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import time
@@ -203,12 +205,16 @@ class BalanceTests(Balance):
         self.vibe(week=80)
         self.work(10)
         self.assertEqual(self.builder(builder="vibe"), "vibe")
+        logged = base.MEMORY.read(ap.LOG) or ""
         state, who, item = self.start(builder="claude")
         self.assertEqual((who, item.get("balanced")), ("claude", None))
-        self.assertEqual([e["kind"] for e in state["inbox"]], ["SONNET BUILD"])
+        self.assertEqual([e["kind"] for e in state["inbox"]], [])
+        self.assertIn("REPORT SONNET BUILD", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
         self.write_readme("Builder checks: exit 0\nBuilder: claude: synthetic reason\n")
+        logged = base.MEMORY.read(ap.LOG) or ""
         state, who, item = self.start()
         self.assertEqual((who, item.get("balanced"), state["inbox"]), ("claude", None, []))
+        self.assertNotIn("SONNET BUILD", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
 
     def test_with_no_claude_place_vibe_takes_it_and_the_last_place_is_taken(self):
         self.vibe(week=80)
@@ -244,10 +250,12 @@ class BalanceTests(Balance):
     def test_a_used_up_window_builds_on_claude_until_its_reset_also_past_the_target(self):
         self.work(45)  # over today's target of 20
         self.vibe(week=100, age=3 * DAY)
+        logged = base.MEMORY.read(ap.LOG) or ""
         state, who, item = self.start()
         self.assertEqual((who, ap.account_of(item)), ("claude", ap.PRIMARY))
         self.assertEqual(item["balanced"], "runs on Claude: Vibe's week is used up until Sun 03 Jan 12:00")
-        self.assertEqual([e["kind"] for e in state["inbox"]], ["NOTE"], "no SONNET BUILD warning")
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["NOTE"], "no SONNET BUILD line")
+        self.assertNotIn("SONNET BUILD", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
         self.vibe(week=100, week_in=-60)
         self.assertEqual(self.builder(), "vibe", "after the reset")
 

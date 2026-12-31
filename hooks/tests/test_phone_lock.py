@@ -1,11 +1,15 @@
 """The lock on the test phone (scripts/phone_lock.py) and its guard in hooks/check-destructive-git.py. Every test uses a
 home folder of its own, so it never reads or takes the real lock."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from git_fixture import load, remove_tree  # noqa: E402
@@ -54,7 +58,7 @@ class LockTests(PhoneTests):
     def test_take_names_the_chat_and_its_process_and_only_that_chat_releases(self):
         self.assertIn("free", self.run_lock("chat-a", "status")[1])
         self.assertEqual(self.run_lock("chat-a", "take", "--what", "a test")[0], 0)
-        self.assertRegex(self.holder(), rf"^chat chat-a pid {os.getpid()}:\d+ in .+ since \d{{4}}-.+: a test$")
+        self.assertRegex(self.holder(), rf"^chat chat-a pid {os.getpid()}:\d+(-\w+)? in .+ since \d{{4}}-.+: a test$")
         self.assertEqual(self.run_lock("chat-a", "take")[0], 0, "its own lock")
         for command in ("take", "release"):
             code, out = self.run_lock("chat-b", command)
@@ -63,12 +67,36 @@ class LockTests(PhoneTests):
         self.assertEqual(self.run_lock("chat-a", "release")[0], 0)
         self.assertIsNone(self.holder())
 
+    def test_take_with_an_unidentifiable_process_fails_without_creating_a_lock(self):
+        with unittest.mock.patch.object(lock, "LOCK", self.folder), \
+                unittest.mock.patch.object(lock, "autopilot") as ap, \
+                unittest.mock.patch.dict(os.environ, self.env("chat-a", pid=4242)), \
+                unittest.mock.patch.object(lock.sys, "stdout", new_callable=io.StringIO), \
+                unittest.mock.patch.object(lock.sys, "stderr", new_callable=io.StringIO) as err:
+            ap.return_value.proc_token.return_value = "4242"
+            self.assertEqual(lock.main(["take"]), 1)
+            self.assertIn("not running or its creation time cannot be read", err.getvalue())
+        self.assertIsNone(self.holder())
+
     def test_a_lock_whose_process_is_gone_is_taken_over(self):
-        self.assertEqual(self.run_lock("chat-a", "take", pid=gone_pid())[0], 0)
+        self.hold(f"chat chat-a pid {gone_pid()}:1 in C:/x since now")
         self.assertIn("process is gone", self.run_lock("chat-b", "status")[1])
-        self.assertEqual(self.run_lock("chat-b", "take")[0], 0)
+        code, out = self.run_lock("chat-b", "take")
+        self.assertEqual(code, 0, out)
         self.assertIn("chat chat-b ", self.holder())
         self.assertEqual(os.listdir(self.home), [".test-phone.lock"], "nothing left aside")
+
+    def test_a_lock_whose_process_ended_after_the_take_is_taken_over(self):
+        chat = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(chat.communicate)
+        self.assertEqual(self.run_lock("chat-a", "take", pid=chat.pid)[0], 0)
+        self.assertEqual(self.run_lock("chat-b", "take")[0], 1)
+        chat.communicate(b"\n")
+        self.assertEqual(self.run_lock("chat-b", "take")[0], 0)
+
+    @unittest.skipIf(os.name == "nt", "the next test has the pids of Windows")
+    def test_a_lock_of_a_script_that_ended_is_gone(self):
+        self.assertTrue(lock.gone(f"{gone_pid()} chat x in /srv/x since now"))
 
     def test_a_reused_pid_does_not_keep_the_phone(self):
         self.hold(f"chat chat-a pid {os.getpid()}:1 in C:/x since now")  # this pid, of a process that started before
@@ -107,6 +135,18 @@ class LockTests(PhoneTests):
         script.wait(timeout=30)
         self.assertTrue(lock.gone(f"{pid} chat x in /c/x since now"))
 
+    def test_the_git_bash_probe_does_not_accept_its_own_or_an_unreadable_pid(self):
+        with unittest.mock.patch.object(lock.os, "name", "nt"), \
+                unittest.mock.patch.object(lock, "git_bash", return_value="bash"), \
+                unittest.mock.patch.object(lock, "autopilot") as ap, \
+                unittest.mock.patch.object(lock.subprocess, "run") as run:
+            ap.return_value.pid_alive.return_value = False
+            for stdout, returncode, expected in (("4242\n", 0, True), ("4243\n", 0, False),
+                                                 ("4243\n", 1, True), ("unreadable\n", 0, False)):
+                with self.subTest(stdout=stdout, returncode=returncode):
+                    run.return_value = subprocess.CompletedProcess([], returncode, stdout=stdout)
+                    self.assertEqual(lock.gone("4242 chat x in C:/x since now"), expected)
+
 
 class ReadTests(unittest.TestCase):
     """Which commands change what is on the phone."""
@@ -116,6 +156,8 @@ class ReadTests(unittest.TestCase):
                 ("adb install -r app.apk", False), ("adb.exe -s emulator-5554 uninstall com.example", False),
                 ("adb -d shell am broadcast -a com.example.PING", False), ('adb shell "am broadcast -a x"', False),
                 ("MSYS_NO_PATHCONV=1 timeout 60 adb install-multiple a.apk b.apk", False), ('"$ADB" install -r a.apk', False),
+                ('A="C:/x/platform-tools/adb.exe"; "$A" install -r a.apk', False), ('A=$(which adb) && ${A} uninstall x.y', False),
+                ("$a = 'C:/x/adb.exe'; & $a install a.apk", True),
                 ("cd /c/x && '/c/Program Files/adb.exe' install a.apk", False), ("python x.py take; adb install a.apk", False),
                 ('bash -c "adb install a.apk"', False), ("bash <<EOF\nadb uninstall com.example\nEOF", False),
                 ("for s in a b; do adb -s $s install x.apk; done", False),
@@ -164,7 +206,7 @@ class GuardTests(PhoneTests):
         self.hold(f"{os.getpid()} chat chat-b in C:/x since now")
         self.assertEqual(self.run_hook("adb install a.apk")[0], 0)
         remove_tree(self.folder)
-        self.hold(f"chat chat-a pid {gone_pid()} in C:/x since now")
+        self.hold(f"chat chat-a pid {gone_pid()}:1 in C:/x since now")
         self.assertEqual(self.run_hook("adb install a.apk")[0], 0)
         self.assertTrue(os.path.isdir(self.folder), "the guard changes nothing")
 

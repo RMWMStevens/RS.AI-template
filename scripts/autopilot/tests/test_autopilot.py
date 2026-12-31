@@ -1,6 +1,9 @@
 """Tests for the autopilot: the guard and prompt hooks, and the loop's stage logic with claude and gh faked.
 Run from the RS.AI folder: python hooks/tests/run_parallel.py
 """
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import ast
 import contextlib
 import csv
 import importlib.util
@@ -8,6 +11,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,9 +65,13 @@ ADDON_JOBS = ap.addon_jobs  # nor does a test start an add-on's job
 ap.addon_jobs = lambda state: None
 READ_VIBE_FOR_BALANCE = ap.read_vibe_for_balance  # nor does a start ask the real Vibe for its usage
 ap.read_vibe_for_balance = lambda state, line: None
+ap.write_start_pack = lambda item: None  # no loop in a test runs the pack's real search, git and gh (its tests: test_start_pack.py)
 FakePC = load("fake_pc", os.path.join(KIT, "tests", "fake_pc.py")).FakePC
 PC = FakePC()
 ap.pc = lambda: PC  # never this PC's memory or Firefox: a test of them sets its own
+ap.LOW_RAM, ap.LOW_COMMIT = 6 * 2**30, 3 * 2**30  # the limits of Windows, on every system: FakePC's numbers are made for them
+ap.os.cpu_count = lambda: 16  # nor its number of processors
+ap.KNOWS_AWAY = True  # the tests set the presence file themselves (test_linux.py tests Linux without one)
 
 
 def tearDownModule():
@@ -78,7 +86,7 @@ def exists(path):
 
 
 def forget(path):
-    """`os.remove`, also for a state file or the log in memory. With state.json go the two files beside it."""
+    """Takes a file away, also a state file or the log in memory. With state.json go the two files beside it."""
     if path not in MEMORY.files:
         return os.remove(path)
     MEMORY.remove(path)
@@ -252,7 +260,7 @@ class GuardTests(unittest.TestCase):
                   f"cp /tmp/s.py \"{rs}/projects/x/s.py\"", "mv /tmp/a.md docs/a.md", "cd sub && echo x > a.txt"):
             self.assertIsNotNone(guard.check("Bash", {"command": c}, home_item, here), c)
         self.assertIsNotNone(guard.check("Bash", {"command": f"echo x >> {HOME_BASH}/plan-changes.md"}, home_item, "/tmp"))
-        bash_rs = "/" + rs[0].lower() + rs[2:]  # C:/x as Git Bash writes it: /c/x
+        bash_rs = "/" + rs[0].lower() + rs[2:] if os.name == "nt" else rs  # C:/x as Git Bash writes it: /c/x
         for c in (f"cp /tmp/s.py \"{bash_rs}/projects/x/s.py\"", f"bash -c 'echo x >> \"{bash_rs}/a.md\"'",
                   "cat <<< \"hi\"\necho x > a.txt", "bash <<'EOF'\necho x > a.txt\nEOF",
                   "cd sub && bash <<'EOF'\necho x > a.txt\nEOF", "cat <<'EOF' | sh\necho x > a.txt\nEOF",
@@ -347,7 +355,8 @@ class PromptTests(unittest.TestCase):
         text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["hookEventName"], "SessionStart")
         self.assertIn('"Shopping list"', text)
-        self.assertIn(d.replace("\\", "/") + "/questions.json", text)
+        self.assertIn(d.replace("\\", "/"), text)
+        self.assertIn("`questions.json` in the autopilot's folder", text)
         self.assertIn("**design**", text)
         self.assertNotIn("Always pick the smaller option.", text)
         for placeholder in ("{title}", "{dir}", "{stage}", "{repo}", "{note}", "{pr}"):
@@ -367,6 +376,32 @@ class PromptTests(unittest.TestCase):
         with open(os.path.join(HOME, "autopilot.log"), encoding="utf-8") as f:
             self.assertIn("prompt.py p-6 build: no rules added", f.read())
 
+    def test_a_helper_of_a_stage_chat_gets_the_bans_and_my_words(self):
+        d = os.path.join(HOME, "items", "p-8")
+        os.makedirs(d, exist_ok=True)
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        open(os.path.join(d, "autopilot.on"), "w").close()
+        ap.write(os.path.join(d, "item.json"), json.dumps({"title": "Zoo", "brief": "Run NO test suite.", "request": None}))
+        ap.write(os.path.join(d, "words.md"), "- Scope: only the web app, caf\u00e9 too\n")
+        start = {"hook_event_name": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"}
+        code, out, _ = run_hook("prompt.py", ["p-8", "build", HOME, "helper"], start)
+        data = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((code, data["hookEventName"]), (0, "SubagentStart"))
+        text = data["additionalContext"]
+        for expected in ("feature \"Zoo\"", "## Never\n- Merge", "Push to `main`", "## My answers\n- Scope: only the web app",
+                         "## What I asked for\nRun NO test suite."):
+            self.assertIn(expected, text)
+        self.assertNotIn("The change I asked for", text)
+        self.assertLess(text.index("## Never"), text.index("## My answers"))
+
+        ap.write(os.path.join(d, "words.md"), "x" * 20000)
+        text = json.loads(run_hook("prompt.py", ["p-8", "build", HOME, "helper"], start)[1])["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(len(text), 10000)
+        self.assertIn("words.md", text[-200:])
+
+        os.rename(os.path.join(d, "autopilot.on"), os.path.join(d, "autopilot.off"))
+        self.assertEqual(run_hook("prompt.py", ["p-8", "build", HOME, "helper"], start)[:2], (0, ""))
+
     def test_a_subagent_gets_no_rules(self):
         d = os.path.join(HOME, "items", "p-7")
         os.makedirs(d, exist_ok=True)
@@ -379,16 +414,18 @@ class PromptTests(unittest.TestCase):
             self.assertEqual(run_hook("prompt.py", ["p-7", "build", HOME, *part], compacted)[:2], (0, ""), part)
 
     def test_each_stage_gets_its_own_part_under_the_hook_limit(self):
-        d = os.path.join(HOME, "items", "p-3")
-        os.makedirs(d, exist_ok=True)
-        open(os.path.join(d, "autopilot.on"), "w").close()
+        home = r"C:\Users\Runner\AppData\Local\Temp\rs-autopilot-test-abcdefgh"  # a fixed, long Windows path
         long = "x" * 120
-        with open(os.path.join(d, "item.json"), "w", encoding="utf-8") as f:
-            json.dump({"title": long, "repo": "C:\\" + long, "note": "C:/" + long + ".md",
-                       "pr": "https://github.com/o/" + long + "/pull/1"}, f)
+        item = {"title": long, "repo": "C:\\" + long, "note": "C:/" + long + ".md",
+                "pr": "https://github.com/o/" + long + "/pull/1"}
         parts = {"design": {"design"}, "build": {"build"}, "change": {"build", "change"}, "ask": {"ask"}}
+        # key_of's maxima: a 61-character feature key (20 + 1 + 40), a 65-character ask key (`ask-` adds four)
         for stage, keep in parts.items():
-            common, staged = prompt.context("p-3", stage, HOME), prompt.context("p-3", stage, HOME, "stage")
+            key = ap.key_of("r" * 20, "t" * 40, ask=stage == "ask")
+            self.assertEqual(len(key), 65 if stage == "ask" else 61)
+            with unittest.mock.patch.object(prompt, "active", return_value=True), \
+                    unittest.mock.patch.object(prompt, "read", return_value=json.dumps(item)):
+                common, staged = prompt.context(key, stage, home), prompt.context(key, stage, home, "stage")
             self.assertLess(len(common), prompt.LIMIT, stage)
             self.assertLess(len(staged), prompt.LIMIT, stage)
             for part in parts:
@@ -439,11 +476,12 @@ class PromptTests(unittest.TestCase):
     def test_every_python_hook_of_a_stage_chat_starts_without_a_shell(self):
         hooks = json.loads(ap.chat_settings("k", "build"))["hooks"]
         all_hooks = [h for groups in hooks.values() for g in groups for h in g["hooks"]]
-        self.assertEqual(len(all_hooks), 6)  # guard, three rule texts, and the wake at Stop and StopFailure
+        # shell checks, write checks, guard on questions, three rule texts, the helper's, wake at Stop and StopFailure
+        self.assertEqual(len(all_hooks), 9)
         for h in all_hooks:
             self.assertEqual((h["command"], h["args"][0]), ("python", "-I"), h)
             self.assertTrue(os.path.isfile(h["args"][1]), h)
-        self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
+        self.assertEqual([g["hooks"][0]["onFailure"] for g in hooks["PreToolUse"]], ["block"] * 3)
         for event in ("Stop", "StopFailure"):
             self.assertTrue(hooks[event][0]["hooks"][0]["args"][1].endswith("/wake.py"), event)
 
@@ -995,8 +1033,9 @@ class LoopTests(unittest.TestCase):
         self.assertNotIn("selfQueued", entry)
 
     def test_key_and_label(self):
-        self.assertEqual(ap.key_of("C:\\Dev\\Widget", "Shopping list: from a recipe!"), "widget-shopping-list-from-a-recipe")
-        self.assertEqual(ap.label({"repo": "C:\\Dev\\Widget", "title": "Theme"}), "Widget · Theme")
+        repo = "C:\\Dev\\Widget" if os.name == "nt" else "/srv/Widget"
+        self.assertEqual(ap.key_of(repo, "Shopping list: from a recipe!"), "widget-shopping-list-from-a-recipe")
+        self.assertEqual(ap.label({"repo": repo, "title": "Theme"}), "Widget · Theme")
 
     def test_three_designs_and_two_builds_fill_the_five_working_places(self):
         s = self.state()
@@ -1441,7 +1480,8 @@ class LoopTests(unittest.TestCase):
         # The dropped tools are a list: another option follows it, so the prompt is never read as a tool name
         start = calls[0].index("--disallowedTools")
         self.assertEqual(calls[0][start + 1:calls[0].index("--name")], ["Workflow", "ScheduleWakeup", "EnterWorktree",
-                         "AskUserQuestion", "ReportFindings", "ShareOnboardingGuide"])
+                         "AskUserQuestion", "ReportFindings", "ShareOnboardingGuide", "RemoteTrigger", "CronCreate",
+                         "PublishPlugin", "SavePlugin", "--strict-mcp-config"])
         self.assertEqual(calls[0][-1], "/rs:design Theme")
         self.assertEqual(chat, {"id": "0a1b2c3d", "sessionId": "s-1", "cwd": self.repo})
 
@@ -1468,6 +1508,10 @@ class LoopTests(unittest.TestCase):
     def cost_state(self, total, models):
         return json.dumps({"type": "cost-state", "totalCostUSD": total, "modelUsage": {
             m: {"costUSD": usd, "outputTokens": out} for m, (usd, out) in models.items()}})
+
+    def cost_state_full(self, total, models, **top):
+        """A cost-state line with the fields the cost row reads: models as {name: {field: value}}, plus top-level fields."""
+        return json.dumps({"type": "cost-state", "totalCostUSD": total, "modelUsage": models, **top})
 
     def write_transcript(self, item, lines):
         """The current chat's transcript, in a projects folder of its own."""
@@ -1503,7 +1547,8 @@ class LoopTests(unittest.TestCase):
                                      "claude-haiku-5-5": (0.001, 200)})], {"reviewFindings": 3})
         item = s["items"][key]
         self.assertEqual(item["stage"], "ready")
-        self.assertEqual(item["costs"], [{"stage": "build", "chat": "00000001", "usd": 12.35, "findings": 3, "models": {
+        self.assertEqual(item["costs"], [{"stage": "build", "chat": "00000001", "usd": 12.35, "findings": 3,
+                                          "tokens": {"output": 1_500_200}, "models": {
             "claude-sonnet-5-5": {"usd": 8.1, "out": 1_200_000}, "claude-opus-5-5": {"usd": 4.24, "out": 300_000},
             "claude-haiku-5-5": {"usd": 0.0, "out": 200}}}])
         ap.save(s)
@@ -1512,11 +1557,23 @@ class LoopTests(unittest.TestCase):
             ap.cmd_status()
         forget(ap.STATE)
         self.assertIn("; build $12.35 (claude-sonnet-5-5 $8.10 1.20M out, claude-opus-5-5 $4.24 0.30M out), "
-                      "3 findings in its first review", out.getvalue())
+                      "3 findings in its first review", out.getvalue())  # status keeps the short form
+        self.assertIn(", 1.500200M out, 3 findings in its first review", MEMORY.read(ap.LOG))  # the log line the count
 
     def test_cost_text_without_models_and_with_one_finding(self):
         self.assertEqual(ap.cost_text({"stage": "change", "usd": 0.0, "models": {}, "findings": 1}),
                          "change $0.00, 1 finding in its first review")
+
+    def test_cost_text_keeps_small_claude_counts_and_the_short_form_drops_the_details(self):
+        rec = {"stage": "build", "usd": 0.05, "models": {}, "tokens": {"input": 12, "thinking": 2663}, "minutes": 2.5,
+               "pct_5h": 17, "pct_week": 16, "kind_usd": (0.01, 0.02, 0.02), "findings": 1}
+        self.assertEqual(ap.cost_text(rec), "build $0.05, 0.000012M in 0.002663M thinking, 2.5 min, 5h 17%, week 16%, "
+                         "new text $0.01, re-read $0.02, output $0.02, 1 finding in its first review")
+        self.assertEqual(ap.cost_text(rec, short=True), "build $0.05, 1 finding in its first review")
+        vibe = {"stage": "build", "usd": 1.0, "models": {}, "estimate": True, "account": "vibe",
+                "tokens": {"input": 3_000_000, "cached": 2_400_000, "output": 300_000}}
+        self.assertEqual(ap.cost_text(vibe), "build on vibe $1.00, list-price estimate, 3.00M in 2.40M cached 0.30M out")
+        self.assertEqual(ap.cost_text(vibe, short=True), ap.cost_text(vibe))
 
     def test_a_cost_state_in_another_shape_is_logged_and_the_pr_still_counts(self):
         s, key = self.build_ready("Odd cost", [json.dumps({"type": "cost-state", "modelUsage": ["x"]})], {})
@@ -1542,7 +1599,7 @@ class LoopTests(unittest.TestCase):
         ap.finish_stage(s, item)
         ap.start_next(s)
         self.assertEqual(item["chat"]["stage"], "build")
-        self.assertEqual(item["costs"], [{"stage": "design", "chat": "00000001", "usd": 3.5,
+        self.assertEqual(item["costs"], [{"stage": "design", "chat": "00000001", "usd": 3.5, "tokens": {"output": 40_000},
                                           "models": {"claude-opus-5-5": {"usd": 3.5, "out": 40_000}}}])
 
     def with_pc(self, name):
@@ -1570,18 +1627,133 @@ class LoopTests(unittest.TestCase):
         (row,) = self.cost_rows()
         self.assertEqual({k: v for k, v in row.items() if k != "time"}, {
             "pc": "desktop", "project": "work", "feature": ap.project_of(key)[1], "stage": "build", "chat": "00000001",
-            "usd": "12.35", "models": "claude-sonnet-5-5:8.10 claude-opus-5-5:4.24", "findings": "3"})
+            "usd": "12.35", "models": "claude-sonnet-5-5:8.10 claude-opus-5-5:4.24", "findings": "3", "out_m": "1.500000"})
         self.assertNotIn("cost-row", ap.read(os.path.join(ap.costs_dir(), "autopilot-costs-desktop.csv")))  # a work key's words
 
     def test_the_loops_row_is_the_one_an_import_makes(self):
         self.with_pc("desktop")
-        self.build_ready("Same row", [self.cost_state(2.5, {"claude-opus-5-5": (2.5, 9000)})], {"reviewFindings": 0})
+        write_usage(self, self.repo, five=17, seven=16)
+        full = self.cost_state_full(9.79, {"claude-sonnet-5-6": {"costUSD": 9.79, "inputTokens": 1_000_000,
+                                                                 "cacheReadInputTokens": 2_000_000, "outputTokens": 9000,
+                                                                 "cacheCreationEphemeral5mInputTokens": 3_000_000,
+                                                                 "thinkingTokens": 4000}}, totalDuration=150_000)
+        self.build_ready("Same row", [full], {"reviewFindings": 0})
         path = os.path.join(ap.costs_dir(), "autopilot-costs-desktop.csv")
         before = ap.read(path)
+        self.assertIn("new_usd", before)  # the kind-$ columns are in the loop's row too
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ap.cmd_costs_import()
         self.assertIn("0 added, 0 changed", out.getvalue())
         self.assertEqual(ap.read(path), before)
+
+    def test_a_cost_state_with_all_fields_fills_the_new_row_columns(self):
+        """R1, R2: the tokens per kind summed over modelUsage in millions, the duration and a fresh reading's percents."""
+        self.with_pc("desktop")
+        write_usage(self, self.repo, five=17, seven=16)
+        full = self.cost_state_full(12.35, {
+            "claude-opus-5-5": {"costUSD": 10.0, "inputTokens": 1_000_000, "cacheReadInputTokens": 2_000_000,
+                                "outputTokens": 3_000_000, "cacheCreationEphemeral5mInputTokens": 4_000_000,
+                                "cacheCreationEphemeral1hInputTokens": 5_000_000, "thinkingTokens": 600_000},
+            "claude-haiku-5-5": {"costUSD": 2.35, "inputTokens": 10_000_000, "cacheReadInputTokens": 20_000_000,
+                                 "outputTokens": 30_000_000, "cacheCreationEphemeral5mInputTokens": 0,
+                                 "cacheCreationEphemeral1hInputTokens": 7_000_000, "thinkingTokens": 800_000}},
+            totalDuration=150_000)
+        s, key = self.build_ready("Full cost", [full], {"reviewFindings": 3})
+        rec = s["items"][key]["costs"][0]
+        self.assertEqual(rec["tokens"], {"input": 11_000_000, "cached": 22_000_000, "output": 33_000_000,
+                                         "cache5m": 4_000_000, "cache1h": 12_000_000, "thinking": 1_400_000})
+        self.assertEqual((rec["minutes"], rec["pct_5h"], rec["pct_week"]), (2.5, 17, 16))
+        (row,) = self.cost_rows()
+        self.assertEqual({k: row[k] for k in ("in_m", "cached_m", "out_m", "cache5m_m", "cache1h_m", "thinking_m",
+                                              "minutes", "pct_5h", "pct_week")},
+                         {"in_m": "11.000000", "cached_m": "22.000000", "out_m": "33.000000", "cache5m_m": "4.000000",
+                          "cache1h_m": "12.000000", "thinking_m": "1.400000", "minutes": "2.5", "pct_5h": "17", "pct_week": "16"})
+        self.assertIn(", 11.000000M in 22.000000M cached 33.000000M out 4.000000M cache 5m 12.000000M cache 1h "
+                      "1.400000M thinking, 2.5 min, 5h 17%, week 16%", MEMORY.read(ap.LOG))
+
+    def test_a_usage_reading_over_ten_minutes_old_leaves_the_percents_empty(self):
+        """R2: a cost row never holds an old number."""
+        self.with_pc("desktop")
+        write_usage(self, self.repo, five=17, seven=16, at_ago=601)
+        s, key = self.build_ready("Old reading", [self.cost_state_full(1.0, {"claude-opus-5-5": {"costUSD": 1.0}})], {})
+        rec = s["items"][key]["costs"][0]
+        self.assertNotIn("pct_5h", rec)
+        self.assertNotIn("pct_week", rec)
+        (row,) = self.cost_rows()
+        self.assertNotIn("pct_5h", row)
+        self.assertNotIn("pct_week", row)
+
+    def test_a_usage_reading_of_another_login_leaves_the_percents_empty(self):
+        """R2: a reading of another login is never kept."""
+        self.with_pc("desktop")
+        write_usage(self, self.repo, five=17, seven=16, account="other@example.com")
+        with unittest.mock.patch.object(ap, "account", lambda acct=ap.PRIMARY: "me@example.com"):
+            s, key = self.build_ready("Other login", [self.cost_state_full(1.0, {"claude-opus-5-5": {"costUSD": 1.0}})], {})
+        rec = s["items"][key]["costs"][0]
+        self.assertNotIn("pct_5h", rec)
+        self.assertNotIn("pct_week", rec)
+
+    def test_a_cost_state_missing_fields_keeps_the_row_with_those_columns_empty(self):
+        """R5: a missing field never stops the stage; its column stays empty, a non-number counts as missing."""
+        self.with_pc("desktop")
+        partial = self.cost_state_full(1.0, {"claude-opus-5-5": {"costUSD": 1.0, "inputTokens": 1_000_000,
+                                                                 "outputTokens": 2_000_000, "thinkingTokens": "many"}})
+        s, key = self.build_ready("Partial cost", [partial], {})
+        self.assertEqual(s["items"][key]["stage"], "ready")
+        rec = s["items"][key]["costs"][0]
+        self.assertEqual(rec["tokens"], {"input": 1_000_000, "output": 2_000_000})
+        self.assertNotIn("minutes", rec)
+        (row,) = self.cost_rows()
+        self.assertEqual((row["in_m"], row["out_m"]), ("1.000000", "2.000000"))
+        for col in ("cached_m", "cache5m_m", "cache1h_m", "thinking_m", "minutes", "pct_5h", "pct_week"):
+            self.assertNotIn(col, row)
+
+    def test_cost_kind_usd_sums_the_kinds_and_checks_them_against_cost_usd(self):
+        """R4: sonnet-5-6 prices (2, 10, 0.10) per million; new = (1M + 2M x 1.25) x 2 = $7.00, re-read $0.30, out $4.00."""
+        usage = {"claude-sonnet-5-6": {"costUSD": 11.32, "inputTokens": 1_000_000, "cacheReadInputTokens": 3_000_000,
+                                       "outputTokens": 400_000, "cacheCreationEphemeral5mInputTokens": 2_000_000,
+                                       "cacheCreationEphemeral1hInputTokens": 0, "webSearchRequests": 2}}
+        self.assertEqual(ap.cost_kind_usd(usage), (7.0, 0.3, 4.0))  # the $0.02 of searches is not in the kinds
+        self.assertIsNone(ap.cost_kind_usd({"claude-xxx-9-9": {"costUSD": 1.0}}))  # no price
+        bad = {**usage, "claude-sonnet-5-6": {**usage["claude-sonnet-5-6"], "costUSD": 99.0}}
+        self.assertIsNone(ap.cost_kind_usd(bad))  # the kinds do not add up to the line's own $
+        self.assertIsNone(ap.cost_kind_usd({}))
+        dated = {"claude-sonnet-5-6-20260101": usage["claude-sonnet-5-6"]}  # a dated snapshot reads as its model
+        self.assertEqual(ap.cost_kind_usd(dated), (7.0, 0.3, 4.0))
+
+    def test_a_cost_state_whose_prices_match_fills_the_kind_columns(self):
+        """R4: the $ per kind in the record, the log line and the CSV row."""
+        self.with_pc("desktop")
+        full = self.cost_state_full(11.32, {"claude-sonnet-5-6": {
+            "costUSD": 11.32, "inputTokens": 1_000_000, "cacheReadInputTokens": 3_000_000, "outputTokens": 400_000,
+            "cacheCreationEphemeral5mInputTokens": 2_000_000, "cacheCreationEphemeral1hInputTokens": 0,
+            "thinkingTokens": 100_000, "webSearchRequests": 2}}, totalDuration=150_000)
+        s, key = self.build_ready("Kind cost", [full], {})
+        rec = s["items"][key]["costs"][0]
+        self.assertEqual(rec["kind_usd"], (7.0, 0.3, 4.0))
+        (row,) = self.cost_rows()
+        self.assertEqual((row["new_usd"], row["reread_usd"], row["out_usd"]), ("7.00", "0.30", "4.00"))
+        self.assertIn(", new text $7.00, re-read $0.30, output $4.00", MEMORY.read(ap.LOG))
+
+    def test_a_cost_state_whose_prices_do_not_match_logs_no_kind_and_keeps_the_row(self):
+        """R4 with R5: a stale price or fast mode leaves the kind columns empty, loudly, and never stops the stage."""
+        self.with_pc("desktop")
+        wrong = self.cost_state_full(99.0, {"claude-sonnet-5-6": {"costUSD": 99.0, "inputTokens": 1_000_000,
+                                                                  "outputTokens": 400_000}})
+        s, key = self.build_ready("Wrong price", [wrong], {})
+        self.assertEqual(s["items"][key]["stage"], "ready")
+        self.assertNotIn("kind_usd", s["items"][key]["costs"][0])
+        self.assertIn("no $ per kind", MEMORY.read(ap.LOG))
+        (row,) = self.cost_rows()
+        self.assertNotIn("new_usd", row)
+
+    def test_a_model_without_a_price_gets_no_kind(self):
+        self.with_pc("desktop")
+        unknown = self.cost_state_full(1.0, {"claude-xxx-9-9": {"costUSD": 1.0, "inputTokens": 1_000_000}})
+        s, key = self.build_ready("Unknown model", [unknown], {})
+        self.assertEqual(s["items"][key]["stage"], "ready")
+        self.assertNotIn("kind_usd", s["items"][key]["costs"][0])
+        self.assertIn("no $ per kind", MEMORY.read(ap.LOG))
 
     def test_a_cost_file_that_cannot_be_written_is_logged_and_the_stage_goes_on(self):
         self.with_pc("desktop")
@@ -1995,6 +2167,7 @@ class LoopTests(unittest.TestCase):
         self.assertIn("Scope: Small", self.fake.started[-1][2][-1])
         self.assertIn("--resume", self.fake.started[-1][2])
         self.assertIn("Scope: Small", ap.read(ap.item_file(key, "qa.md")))
+        self.assertIn("Scope: Small", ap.read(ap.item_file(key, "words.md")))  # what a helper of the chat gets
         forget(ap.STATE)
 
     def test_a_chat_with_an_answered_prompt_takes_its_working_place_again_at_once(self):
@@ -2260,9 +2433,125 @@ class LoopTests(unittest.TestCase):
         self.assertEqual([line["kind"] for line in note], ["NOTE"])
         self.assertIn("run without asking", note[0]["text"])
 
+    def add_setup_file(self, folder, rel, text):
+        ap.write(os.path.join(folder, *rel.split("/")), text)
+
+    def test_a_stage_waits_while_the_repo_has_a_new_or_changed_setup_file(self):
+        self.addCleanup(lambda: os.path.exists(ap.APPROVED_SETUP) and os.remove(ap.APPROVED_SETUP))
+        s = self.state()
+        key = self.pending(s, "Feature S")
+        for rel in (".claude/settings.json", ".claude/hooks/x.py", ".mcp.json", ".vibe/config.toml"):
+            self.add_setup_file(self.repo, rel, "one")
+        self.add_setup_file(self.repo, ".claude/commands/free.md", "no approval needed")
+        ap.start_next(s)
+        ap.start_next(s)  # told once
+        self.assertEqual(([p["key"] for p in s["pending"]], self.fake.started), ([key], []))
+        lines = [e["text"] for e in s["inbox"] if e["kind"] == "SETUP"]
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"approve-setup {key}", lines[0])
+        self.assertIn(".claude/hooks/x.py, .claude/settings.json, .mcp.json, .vibe/config.toml", lines[0])
+        self.assertNotIn("free.md", lines[0])
+
+        def approve(seen=None):
+            seen = seen or s["setupWaits"][key]["seen"]
+            ap.save(s)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ap.cmd_approve_setup(key, seen)
+            return ap.load()
+
+        first = s["setupWaits"][key]["seen"]
+        self.assertIn(f"`approve-setup {key} {first}`", lines[0])
+        self.add_setup_file(self.repo, ".mcp.json", "not the one the line named")
+        ap.start_next(s)
+        with self.assertRaises(SystemExit) as refused:
+            approve(first)
+        self.assertIn("Refused", str(refused.exception))
+        s = ap.load()
+        self.add_setup_file(self.repo, ".mcp.json", "one")
+        ap.start_next(s)
+        s = approve()
+        self.add_setup_file(self.repo, ".mcp.json", "two")  # changed since the line: asks again
+        ap.start_next(s)
+        self.assertEqual(self.fake.started, [])
+        self.assertIn(": .mcp.json. Read them", [e["text"] for e in s["inbox"] if e["kind"] == "SETUP"][-1])
+        s = approve()
+        os.remove(os.path.join(self.repo, ".claude", "hooks", "x.py"))  # a removed file runs nothing
+        ap.start_next(s)
+        self.assertEqual([k for k, _, _ in self.fake.started], [key])
+
+    def test_items_that_wait_for_the_same_setup_files_share_one_line(self):
+        s = self.state()
+        first, second = self.pending(s, "Feature U"), self.pending(s, "Feature V")
+        self.add_setup_file(self.repo, ".mcp.json", "one")
+        ap.start_next(s)
+        self.assertEqual(sorted(s["setupWaits"]), sorted([first, second]))
+        self.assertEqual([e["kind"] for e in s["inbox"]].count("SETUP"), 1)
+        self.addCleanup(lambda: os.path.exists(ap.APPROVED_SETUP) and os.remove(ap.APPROVED_SETUP))
+        ap.clear_reports(s, first)  # what `drop` does: the other one then says it waits
+        s["items"][first] = {**next(p for p in s["pending"] if p["key"] == first), "stage": "dropped"}  # `drop` keeps it
+        s["pending"] = [p for p in s["pending"] if p["key"] != first]
+        ap.start_next(s)
+        self.assertEqual(list(s["setupWaits"]), [second])
+        self.assertEqual([e["key"] for e in s["inbox"] if e["kind"] == "SETUP"], [second])
+        first = second
+        ap.save(s)
+        with contextlib.redirect_stdout(io.StringIO()):
+            ap.cmd_approve_setup(first, s["setupWaits"][first]["seen"])
+        self.assertEqual(ap.load()["setupWaits"], {})  # one yes covers both
+
+    def test_a_vibe_stage_waits_while_its_worktree_has_a_setup_file_i_did_not_approve(self):
+        s = self.state()
+        key = self.pending(s, "Feature T")
+        tree = tempfile.mkdtemp(prefix="tree-")
+        self.addCleanup(shutil.rmtree, tree, ignore_errors=True)
+        self.add_setup_file(tree, ".vibe/config.toml", "allow all")
+        launched = []
+        with unittest.mock.patch.object(ap, "builder_of", lambda *a: "vibe"), \
+                unittest.mock.patch.object(ap, "prechecks", lambda state, repo, acct=None: (None, repo)), \
+                unittest.mock.patch.object(ap, "vibe_setup",lambda item, stage: {"worktree": tree, "branch": "b"}), \
+                unittest.mock.patch.object(ap, "vibe_launch", lambda *a, **k: launched.append(a)):
+            ap.start_next(s)
+            ap.start_next(s)
+        self.assertEqual((launched, self.fake.started), ([], []))
+        self.assertEqual([(p["key"], p["setupFolder"]) for p in s["pending"]], [(key, tree)])
+        self.assertNotIn(key, s["items"])
+        self.assertEqual([e["kind"] for e in s["inbox"]].count("SETUP"), 1)
+
+    def test_a_vibe_stage_trusts_the_repo_before_vibe_starts(self):
+        s = self.state()
+        key = self.pending(s, "Feature V")
+        calls = []
+        setup = ap.load_module("rs_setup", os.path.join(ap.RS, "setup.py"))
+
+        with unittest.mock.patch.object(setup, "trust_own_repo",
+                                        lambda repo, logins, parent: calls.append(repo) or (["Vibe"], "", {})), \
+                unittest.mock.patch.object(ap, "builder_of", lambda *a: "vibe"), \
+                unittest.mock.patch.object(ap, "write_item_json", lambda item: None), \
+                unittest.mock.patch.object(ap, "start_vibe", lambda *a: calls.append("vibe") or True):
+            ap.start_stage(s, {"key": key, "title": "Feature V", "repo": self.repo}, "build")
+
+        self.assertEqual(calls, [Path(self.repo), "vibe"])
+        self.assertIn(f"trusted {setup.trust_key(Path(self.repo))} for Vibe:", "\n".join(e["text"] for e in s["inbox"]))
+
+    def test_add_trusts_the_repo_and_the_note_is_kept(self):
+        self.addCleanup(setattr, ap, "git", ap.git)
+        ap.git = lambda repo, *args: (0, self.repo, "")
+        calls = []
+        setup = ap.load_module("rs_setup", os.path.join(ap.RS, "setup.py"))
+
+        with unittest.mock.patch.object(setup, "trust_own_repo",
+                                        lambda repo, logins, parent: calls.append(repo) or (["primary"], "", {})), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ap.cmd_add(self.repo, "Trusted at add")
+
+        self.assertEqual(calls, [Path(self.repo)])
+        notes = [e["text"] for e in ap.load()["inbox"] if "trusted " in e["text"]]
+        self.assertEqual(len(notes), 1, notes)
+
     def test_rule_path(self):
         self.assertEqual(ap.rule_path(os.path.join(os.path.expanduser("~"), ".claude", "x")), "~/.claude/x")
-        self.assertEqual(ap.rule_path("D:\\work\\x"), "//d/work/x")
+        path, rule = ("D:\\work\\x", "//d/work/x") if os.name == "nt" else ("/srv/work/x", "//srv/work/x")
+        self.assertEqual(ap.rule_path(path), rule)
 
     def test_notes_show_while_the_chat_works(self):
         s = self.state()
@@ -2935,6 +3224,7 @@ class LoopTests(unittest.TestCase):
         ap.check_chat(s, s["items"][key], {}, first=False)
         self.assertEqual(len(self.fake.started), 1)
 
+    @unittest.skipUnless(os.name == "nt", "only Windows has claude.exe")
     def test_a_claude_cmd_on_path_stops_with_the_fix(self):
         ap.need_tools = self.saved["need_tools"]
         which = ap.shutil.which
@@ -3014,8 +3304,7 @@ class LoopTests(unittest.TestCase):
         for part, kinds in (("problems.md", ("HELD", "ASKS", "LOGIN", "PERMISSION", "BROKEN")), ("merging.md", ("MERGE",))):
             for kind in kinds:
                 self.assertEqual(self.parts_printed(self.busy_state((kind, "k"), (kind, "k2"))), [part], kind)
-        for kind in ("READY", "NOTE", "QUESTIONS", "DUE", "FAILOVER", "SONNET BUILD", "OPUS BUILD", "STOPPED", "PAUSED",
-                     "MERGED", "NOTES"):
+        for kind in ("READY", "NOTE", "QUESTIONS", "DUE", "STOPPED", "PAUSED", "MERGED", "NOTES"):
             self.assertEqual(self.parts_printed(self.busy_state((kind, "k"))), [], kind)
 
     def test_wait_says_once_that_the_command_changed_since_this_chat_read_it(self):
@@ -3424,7 +3713,7 @@ class LoopTests(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(ap.WAKE) and os.remove(ap.WAKE))
         argv = {"add": ["add", "--repo", self.repo, "--title", "T"], "merge": ["merge", "k", "abc1234"],
                 "revert": ["revert", "k"], "unhold": ["unhold", "k"], "drop": ["drop", "k"], "start": ["start"],
-                "vibe-resume": ["vibe-resume", "--repo", self.repo]}
+                "vibe-resume": ["vibe-resume", "--repo", self.repo], "approve-setup": ["approve-setup", "k", "1a2b3c4d"]}
         self.assertEqual(sorted(argv), sorted(set(ap.WAKES) - {"move"}))  # an add-on adds `move`, and tests it
         for name, args in argv.items():
             with self.subTest(name):
@@ -3533,6 +3822,44 @@ class LoopTests(unittest.TestCase):
         self.assertIsNone(ap.repo_checks(self.repo))
         self.assertEqual(calls.count("fetch"), 1)
 
+    def test_rs_ai_moves_only_to_the_commit_that_passed_the_check(self):
+        calls = []
+
+        def git(repo, *args, timeout=120):
+            calls.append(args)
+            answers = {"rev-parse": "main", "symbolic-ref": "origin/main", "rev-list": "2", "status": ""}
+            if args[:3] == ("rev-list", "--count", "origin/main..HEAD"):
+                return 0, "0", ""
+            return 0, answers.get(args[0], ""), ""
+
+        for target, expected in (("abc123", [("merge", "--ff-only", "abc123")]), (None, [])):
+            with self.subTest(target=target), unittest.mock.patch.object(ap, "git", git), \
+                    unittest.mock.patch.object(ap, "fetch", lambda repo: None), \
+                    unittest.mock.patch.object(ap, "is_rs", lambda repo: True), \
+                    unittest.mock.patch.object(ap, "checked_main", lambda repo: target):
+                calls.clear()
+                self.assertIsNone(ap.repo_checks(self.repo))
+                self.assertEqual([c for c in calls if c[0] == "merge"], expected)
+
+    def test_a_main_that_fails_the_check_is_not_taken_and_reported_once(self):
+        def run(*args):
+            return subprocess.run(["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                   *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        run("init", "-q", "-b", "main")
+        run("commit", "-qm", "one", "--allow-empty")
+        run("remote", "add", "origin", "https://example.invalid/o/r.git")  # not GitHub: nothing can be checked
+        run("update-ref", "refs/remotes/origin/main", run("commit-tree", "-p", "HEAD", "-m", "two", "HEAD^{tree}"))
+
+        state = {"reported": {}, "inbox": []}
+        with unittest.mock.patch.object(ap, "prechecks",
+                                        lambda s, repo: (ap.checked_main(repo) and None, repo)):
+            for _ in range(2):
+                self.assertTrue(ap.prechecks_ok(state, self.repo))
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["NOTE"])
+        self.assertIn("RS.AI was not brought up to date", state["inbox"][0]["text"])
+        self.assertIn("pull --rebase", state["inbox"][0]["text"])
+
     def test_a_failed_fetch_is_not_remembered(self):
         calls = self.fake_git(code=1)
         self.assertEqual(ap.repo_checks(self.repo)[0], "fetch")
@@ -3583,7 +3910,9 @@ class LoopTests(unittest.TestCase):
     def test_the_gallery_waits_for_its_clone(self):
         s = self.state()
         s["galleryDue"] = ap.now_iso()
-        missing = os.path.join(tempfile.mkdtemp(prefix="rs-gallery-clone-test-"), "no-clone")
+        folder = tempfile.mkdtemp(prefix="rs-gallery-clone-test-")
+        self.addCleanup(remove_tree, folder)
+        missing = os.path.join(folder, "no-clone")
         fake = unittest.mock.Mock(default_clone=lambda: missing)
         # as above: without it the public template stops at "no script", before the clone check
         with unittest.mock.patch.object(ap, "GALLERY", __file__), \
@@ -3822,12 +4151,21 @@ class LoopTests(unittest.TestCase):
                            "chat": {"id": "0000000a", "sessionId": "s-ask", "stage": "ask", "started": ap.now_iso()}}
         ap.write(ap.item_file(key, "answer.md"), "First answer.")
         ap.save(s)
+        trusted = []
+
+        def trust(folder, logins, parent):
+            trusted.append((str(folder), len(self.fake.started)))
+            return [], "", {}
+
+        setup = ap.load_module("rs_setup", os.path.join(ap.RS, "setup.py"))
         try:
-            with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    unittest.mock.patch.object(setup, "trust_own_repo", trust):
                 ap.cmd_add(repo, "Firefox flash", question="And on Safari?")
             s = ap.load()
         finally:
             forget(ap.STATE)
+        self.assertEqual(trusted, [(str(Path(repo)), 0)])  # before the chat resumes
         self.assertEqual(s["items"][key]["stage"], "ask")
         self.assertEqual(self.fake.started[-1][2][:2], ["--resume", "s-ask"])
         self.assertIn("And on Safari?", self.fake.started[-1][2][2])
@@ -3902,11 +4240,11 @@ class LoopTests(unittest.TestCase):
         self.assertNotIn("Old one", out.getvalue())
 
     def test_every_stage_lets_the_guard_see_file_writes(self):
-        ask = json.loads(ap.chat_settings("k", "ask"))["hooks"]["PreToolUse"][0]
-        build = json.loads(ap.chat_settings("k", "build"))["hooks"]["PreToolUse"][0]
-        self.assertIn("Write", ask["matcher"])
-        self.assertEqual(ask["matcher"], build["matcher"])  # any stage chat could write the guard's own files
-        self.assertEqual(ask["hooks"][0]["args"][-1], "ask")
+        ask, build = (json.loads(ap.chat_settings("k", stage)) for stage in ("ask", "build"))
+        matchers = [[g["matcher"] for g in s["hooks"]["PreToolUse"]] for s in (ask, build)]
+        self.assertIn("Write|Edit", matchers[0])
+        self.assertEqual(matchers[0], matchers[1])  # any stage chat could write the guard's own files
+        self.assertEqual(ask["env"]["RS_CHAT_STAGE"], "ask")  # what the write checks hand to the guard
 
 
 class Clock:
@@ -4091,6 +4429,9 @@ class MergeAloneTests(unittest.TestCase):
         self.assertEqual(self.merged, [])
 
     def test_check_pr_one_part_fails_no_merge_line(self):
+        patch = unittest.mock.patch.object(ap, "base_merged", lambda *_: "")  # else it asks the real `gh`
+        patch.start()
+        self.addCleanup(patch.stop)
         cases = {
             "at the PC": lambda s, a, url: setattr(ap, "away", lambda: False),
             "nothing waits": lambda s, a, url: s["items"].pop(ap.key_of(self.repo, "Login")),
@@ -5206,17 +5547,17 @@ class MergeAloneTests(unittest.TestCase):
         self.assertIn("goes on by itself once the fix's PR merges", stopped[0]["text"])
 
     def test_open_revert_takes_the_pr_url_or_fails_loudly(self):
-        item = {"pr": "https://github.com/o/r/pull/30", "repo": self.repo}
-        ap.run = lambda args, timeout=120, cwd=None: (0, "https://github.com/o/r/pull/41\n", "")
-        self.assertEqual(ap.open_revert(item, "x"), "https://github.com/o/r/pull/41")
-        hint = "hint: … gh event listen --resource https://github.com/o/r/pull/30 --event …"
-        ap.run = lambda args, timeout=120, cwd=None: (0, "https://github.com/o/r/pull/41\n", hint)
-        self.assertEqual(ap.open_revert(item, "x"), "https://github.com/o/r/pull/41")
-        for out in ("Created a revert", ""):  # only a hint that names the reverted PR is no answer either
-            ap.run = lambda args, timeout=120, cwd=None, out=out: (0, out, hint)
-            with self.assertRaises(RuntimeError) as e:
-                ap.open_revert(item, "x")
-            self.assertIn("printed no URL of a new PR", str(e.exception))
+        url, new, calls = "https://github.com/o/r/pull/30", "https://github.com/o/r/pull/41", []
+        ap.gh_pr = lambda u, fields=None: {"id": "PR_abc"}
+        self.fake_gh(calls, (0, new, ""))
+        self.assertEqual(ap.open_revert({"pr": url}, "it gave 502"), new)
+        self.assertEqual(calls[0][1:3], ["api", "graphql"])
+        self.assertIn("id=PR_abc", calls[0])
+        self.assertIn(f"body=Reverts {url}: it gave 502", calls[0])
+        for answer, said in (((1, "", "GraphQL: not mergeable"), "not mergeable"), ((0, "null", ""), "no URL")):
+            self.fake_gh([], answer)
+            with self.subTest(said=said), self.assertRaisesRegex(RuntimeError, said):
+                ap.open_revert({"pr": url}, "x")
 
     def test_check_waiting_a_feature_that_also_waits_for_a_fix_is_handed_over_after_the_fix(self):
         s = self.state()
@@ -5359,8 +5700,8 @@ class MergeAloneTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         root = folder.name
         paths = {}
-        for rel in ("scripts/autopilot/autopilot.py", "scripts/vibe_run.py", "scripts/pc.py", "setup.py",
-                    "scripts/autopilot/tests/test_x.py", "hooks/tests/test_y.py"):
+        for rel in ("scripts/autopilot/autopilot.py", "scripts/autopilot/autopilot_body.py", "scripts/vibe_run.py",
+                    "scripts/pc.py", "setup.py", "scripts/autopilot/tests/test_x.py", "hooks/tests/test_y.py"):
             path = os.path.join(root, *rel.split("/"))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
@@ -5369,7 +5710,7 @@ class MergeAloneTests(unittest.TestCase):
         with unittest.mock.patch.object(ap, "RS", root), \
                 unittest.mock.patch.object(ap, "SELF", paths["scripts/autopilot/autopilot.py"]), \
                 unittest.mock.patch.object(ap, "spawn_detached", lambda args, out: ("4242:99", True)):
-            for rel in ("scripts/vibe_run.py", "scripts/pc.py", "setup.py"):
+            for rel in ("scripts/autopilot/autopilot_body.py", "scripts/vibe_run.py", "scripts/pc.py", "setup.py"):
                 born = ap.code_time()
                 os.utime(paths[rel], (time.time() + 10, time.time() + 10))
                 self.assertTrue(ap.restart_on_new_code({**self.state(), "loop": "1:1"}, born), rel)
@@ -6487,8 +6828,9 @@ class GuardPushAndFormTests(unittest.TestCase):
         self.assertIsNotNone(self.blocked(f'cd "{self.repo}" && git push', cwd=self.branch))
         self.assertIsNotNone(self.blocked(f"Set-Location -Path '{self.repo}'; git push", cwd=self.branch))
         self.assertIsNotNone(self.blocked('cd "$SOMEWHERE" && git push', cwd=self.branch))  # a folder it cannot read
-        msys = "/" + self.repo[0].lower() + self.repo[2:].replace("\\", "/")  # C:\x as Git Bash writes it: /c/x
-        self.assertIsNotNone(self.blocked(f"cd {msys} && git push", cwd=self.branch))
+        if os.name == "nt":
+            msys = "/" + self.repo[0].lower() + self.repo[2:].replace("\\", "/")  # C:\x as Git Bash writes it: /c/x
+            self.assertIsNotNone(self.blocked(f"cd {msys} && git push", cwd=self.branch))
 
     def test_a_push_from_a_branch_with_a_letter_outside_ascii_passes(self):
         # git prints UTF-8; the second byte of this letter has no meaning in the default text encoding of Windows
@@ -6634,7 +6976,7 @@ class GuardPushAndFormTests(unittest.TestCase):
 
 
 class OpenStepsTests(unittest.TestCase):
-    """The `## Open steps` sections: the reader, the overview in `status`, the DUE reminder and the loop."""
+    """The `## Open steps` sections: the reader, the overviews in `status` and `steps`, the DUE reminder and the loop."""
 
     NOTE = ("# Plan\n\n## Open steps\n\n- due 2026-12-09 03:17 · step 6 on the test server (read only)\n"
             "- waits for the next .NET patch · step 7\n- when I decide · go-live steps\n- optional · step 5, old kernels\n\n"
@@ -6714,13 +7056,19 @@ class OpenStepsTests(unittest.TestCase):
                          [("a.md", "optional", "capitals"), ("b.md", "optional", "two spaces"),
                           ("c.md", "unreadable", "the note is not UTF-8")])
 
-    def test_status_lists_the_steps_in_groups_with_their_notes(self):
+    def test_reader_lists_a_note_that_cannot_be_opened(self):
+        self.note("a.md", self.NOTE)
+        with unittest.mock.patch("builtins.open", side_effect=OSError("read failed")):
+            steps = ap.read_open_steps()
+        self.assertEqual([(s["file"], s["kind"], s["what"]) for s in steps],
+                         [("a.md", "unreadable", "the note could not be read")])
+
+    def test_steps_lists_the_steps_in_groups_with_their_notes(self):
         self.note("server/plan.md", self.NOTE)
         self.note("widget/login.md", "## Open steps\n- due 2026-12-08 20:00 · passed step\n- due 2026-12-08 22:30 · "
                   "a step to come\n- nonsense line\n")
-        ap.save(self.state())
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            ap.cmd_status()
+            ap.cmd_steps()
         text = out.getvalue()
         order = ["Open steps, due now:\n- Tue 08 Dec 20:00 · passed step [widget/login.md]",
                  "Open steps, due later:\n- Tue 08 Dec 22:30 · a step to come [widget/login.md]\n"
@@ -6731,6 +7079,76 @@ class OpenStepsTests(unittest.TestCase):
                  "Open steps the RS Autopilot cannot read (shape: `- {when} · {what}`):\n- nonsense line [widget/login.md]"]
         at = [text.index(x) for x in order]
         self.assertEqual(at, sorted(at))
+
+    def test_status_counts_the_steps_it_leaves_out(self):
+        self.note("server/plan.md", self.NOTE)
+        self.note("widget/login.md", "## Open steps\n- due 2026-12-08 20:00 · passed step\n- due 2026-12-08 22:30 · "
+                  "a step to come\n- nonsense line\n")
+        ap.save(self.state())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.cmd_status()
+        text = out.getvalue()
+        steps_text = text[text.index("\nOpen steps"):]
+        order = ["Open steps, due now:\n- Tue 08 Dec 20:00 · passed step [widget/login.md]",
+                 "Open steps, due later:\n- 2 more steps; run `autopilot.py steps` for the rest",
+                 "Open steps, waiting for an event:\n- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps, when I decide:\n- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps, optional:\n- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps the RS Autopilot cannot read (shape: `- {when} · {what}`):\n"
+                 "- 1 more step; run `autopilot.py steps` for the rest"]
+        at = [steps_text.index(x) for x in order]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(steps_text.count("run `autopilot.py steps`"), 5)
+        for omitted in ("a step to come", "step 6 on the test server", "step 7", "go-live steps", "step 5, old kernels",
+                        "nonsense line"):
+            self.assertNotIn(omitted, steps_text)
+
+    def test_status_prints_autopilot_chat_lines_and_counts_their_unmarked_siblings(self):
+        self.note("a.md", "## Open steps\n"
+                  "- due 2026-12-08 22:30 · future sibling\n"
+                  "- due 2026-12-09 03:17 · leave a task autopilot chat: from another PC\n"
+                  "- waits for a merge · waiting sibling\n"
+                  "- waits for a review · hand over (Autopilot Chat)\n"
+                  "- when I decide · decide sibling\n"
+                  "- optional · optional sibling\n"
+                  "- nonsense autopilot chat: unreadable marked\n"
+                  "- another nonsense line\n")
+        ap.save(self.state())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.cmd_status()
+        text = out.getvalue()
+        steps_text = text[text.index("\nOpen steps"):]
+        order = ["Open steps, due later:\n- Wed 09 Dec 03:17 · leave a task autopilot chat: from another PC [a.md]\n"
+                 "- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps, waiting for an event:\n- waits for a review · hand over (Autopilot Chat) [a.md]\n"
+                 "- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps, when I decide:\n- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps, optional:\n- 1 more step; run `autopilot.py steps` for the rest",
+                 "Open steps the RS Autopilot cannot read (shape: `- {when} · {what}`):\n"
+                 "- nonsense autopilot chat: unreadable marked [a.md]\n- 1 more step; run `autopilot.py steps` for the rest"]
+        at = [steps_text.index(x) for x in order]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(steps_text.count("run `autopilot.py steps`"), 5)
+        for omitted in ("future sibling", "waiting sibling", "decide sibling", "optional sibling", "another nonsense line"):
+            self.assertNotIn(omitted, steps_text)
+
+    def test_status_prints_a_step_marked_in_its_when_part(self):
+        self.note("a.md", "## Open steps\n- waits for the autopilot chat to restart · check the push\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.print_open_steps(ap.read_open_steps(), brief=True)
+        self.assertEqual(out.getvalue(), "\nOpen steps, waiting for an event:\n"
+                         "- waits for the autopilot chat to restart · check the push [a.md]\n")
+
+    def test_main_dispatches_steps(self):
+        class Out(io.StringIO):
+            def reconfigure(self, **kwargs):
+                pass
+
+        self.note("a.md", "## Open steps\n- optional · from the command\n")
+        with unittest.mock.patch.object(sys, "argv", ["autopilot.py", "steps"]), \
+                contextlib.redirect_stdout(Out()) as out:
+            ap.main()
+        self.assertIn("- from the command [a.md]", out.getvalue())
 
     def test_status_says_a_reminder_waits_for_a_loop_that_does_not_run(self):
         self.note("a.md", "## Open steps\n- due 2026-12-09 03:17 · step\n")
@@ -6744,6 +7162,12 @@ class OpenStepsTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ap.cmd_status()
         self.assertNotIn("Open steps", out.getvalue())
+        self.assertNotIn("No open steps.", out.getvalue())
+
+    def test_steps_without_open_steps_says_so(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ap.cmd_steps()
+        self.assertEqual(out.getvalue(), "No open steps.\n")
 
     def test_a_due_step_reminds_once_when_its_time_has_passed(self):
         self.note("a.md", "## Open steps\n- due 2026-12-09 03:17 · step 6\n")
@@ -6811,9 +7235,16 @@ class OpenStepsTests(unittest.TestCase):
         for kind in ("HELD", "ASKS", "PERMISSION"):
             self.assert_away_with(kind, "k (Widget · Recipes): the build chat needs you")
 
-    def test_a_build_that_goes_to_claude_prints_no_away(self):
-        for kind in ("FAILOVER", "SONNET BUILD", "OPUS BUILD"):
-            self.assert_away_with(kind, "k (Widget · Recipes): the build runs on Claude", away=False)
+    def test_the_waiter_prints_away_at_all_times_where_nothing_knows_it(self):
+        with unittest.mock.patch.object(ap, "KNOWS_AWAY", False):
+            for kind, told in (("QUESTIONS", True), ("READY", True), ("NOTE", False)):
+                s = self.state()
+                s["inbox"].append({"at": ap.now_iso(), "kind": kind, "key": None, "text": "k", "now": True})
+                ap.save(s)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    ap.cmd_wait(take_over=True)
+                self.assertEqual("AWAY: it is not known whether you are there, so push" in out.getvalue(), told, kind)
+            self.assertFalse(ap.away(), "nothing merges alone")
 
     def assert_away_with(self, kind, text, away=True):
         s = self.state()
@@ -7022,8 +7453,7 @@ class WaiterHoldTests(unittest.TestCase):
 
     def test_every_other_kind_and_a_line_the_chat_waits_for_come_at_once(self):
         for kind, extra in [(k, {}) for k in ("READY", "QUESTIONS", "MERGE", "ANSWER", "HELD", "ASKS", "PERMISSION",
-                                               "LOGIN", "DUE", "BROKEN", "PAUSED", "FAILOVER", "SONNET BUILD",
-                                               "OPUS BUILD", "SOMETHING NEW")] + [("MERGED", {"now": True})]:
+                                               "LOGIN", "DUE", "BROKEN", "PAUSED", "SOMETHING NEW")] + [("MERGED", {"now": True})]:
             with self.subTest(kind):
                 self.assertEqual(self.run_waiter(self.state(kind, **extra)), (0, [f"{kind} {kind} text"]))
 
@@ -7266,6 +7696,52 @@ class CostHistoryTests(unittest.TestCase):
         self.assertEqual((one["stage"], one["findings"]), ("change", "1"))
         self.assertIsNone(ap.cost_row("2026-12-18 17:01:05 loop started (pid 4)", "desktop"))
 
+    def test_an_old_and_a_new_cost_line_give_their_own_rows(self):
+        """R3: a line written before this change keeps its shape; a new line fills the new columns."""
+        old = ap.cost_row(self.line("18 10:00:00", "widget-a", "c1", "build $1.00 (claude-opus-5-5 $1.00 0.10M out)"),
+                          "desktop")
+        self.assertEqual(old["usd"], "1.00")
+        for col in ("in_m", "cached_m", "out_m", "cache5m_m", "cache1h_m", "thinking_m", "minutes", "pct_5h", "pct_week"):
+            self.assertNotIn(col, old)
+        rec = {"stage": "build", "usd": 2.0, "models": {"claude-opus-5-5": {"usd": 2.0, "out": 3_000_000}},
+               "tokens": {"input": 1_000_000, "cached": 2_000_000, "output": 3_000_000, "thinking": 500_000},
+               "minutes": 2.5, "pct_5h": 17, "pct_week": 16, "findings": 2}
+        new = ap.cost_row(self.line("18 11:00:00", "widget-a", "c2", ap.cost_text(rec)), "desktop")
+        self.assertEqual({k: new[k] for k in ("in_m", "cached_m", "out_m", "thinking_m", "minutes", "pct_5h",
+                                              "pct_week", "findings")},
+                         {"in_m": "1.000000", "cached_m": "2.000000", "out_m": "3.000000", "thinking_m": "0.500000",
+                          "minutes": "2.5", "pct_5h": "17", "pct_week": "16", "findings": "2"})
+        self.assertNotIn("basis", new)
+        self.assertNotIn("cache5m_m", new)
+        self.assertNotIn("cache1h_m", new)
+
+    def test_the_report_shows_the_share_of_dollars_by_kind_per_stage(self):
+        """R4: per stage the share of $ for new text, re-read text and output, over the chats that have kind-$."""
+        def row(chat, stage, usd, kind=None, account="primary"):
+            r = {"time": "2026-12-30 10:00:00", "pc": "desktop", "project": "widget", "feature": "a", "stage": stage,
+                 "chat": chat, "usd": usd, "models": {}, "findings": None, "account": account}
+            if kind:
+                r.update({"new_usd": kind[0], "reread_usd": kind[1], "out_usd": kind[2]})
+            return r
+        rows = [row("c1", "build", 10.0, (7.0, 1.0, 2.0)), row("c2", "build", 4.0, (1.0, 1.0, 2.0)),
+                row("c3", "design", 5.0), row("c4", "build", 1.0, account="vibe")]  # no kind-$: left out
+        text = ap.costs_report(rows)
+        self.assertIn("Share of $ by kind", text)
+        self.assertIn("| build | 2 | 57% | 14% | 29% |", text)  # 8/14, 2/14, 4/14
+        self.assertIn("Kind-$ in 2 of 3 Claude chats", text)  # the Vibe row is not counted in the total
+        section = text.split("Share of $ by kind")[1].split("By project and PC")[0]
+        self.assertNotIn("design", section)  # the design chat has no kind-$ and is left out of that table
+        self.assertNotIn("Share of $ by kind", ap.costs_report([row("c3", "design", 5.0)]))
+
+    def test_cost_prices_hold_the_same_models_and_prices_as_the_usage_script(self):
+        """COST_PRICES and claude-usage.py's PRICES are two tables by decision, so a test keeps them the same."""
+        path = os.path.join(os.path.dirname(os.path.dirname(KIT)), "scripts", "claude-usage.py")
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        prices = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "PRICES" for t in n.targets))
+        self.assertEqual(ap.COST_PRICES, prices)
+
     def test_the_longest_project_folder_names_the_feature_and_anything_else_is_work(self):
         self.assertEqual(ap.project_of("rs-old-autopilot-cost-history"), ("claude-improvement", "autopilot-cost-history"))
         self.assertEqual(ap.project_of("rs-other-thing"), ("rs", "other-thing"))
@@ -7399,6 +7875,28 @@ class CostHistoryTests(unittest.TestCase):
             ap.cmd_costs_import()
         self.assertEqual(len(calls), 1)
 
+    def test_from_a_worktree_the_cost_file_is_the_one_of_the_main_checkout(self):
+        main, work = os.path.join(self.folder, "main"), os.path.join(self.folder, "work")
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run(["git", "init", "-q", "-b", "main", main], check=True)
+        subprocess.run(["git", "-C", main, *identity, "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+        subprocess.run(["git", "-C", main, "worktree", "add", "-q", "-b", "feature", work], check=True)
+        for rs, expected in ((work, main), (main, main)):
+            with unittest.mock.patch.multiple(ap, RS=rs, NOTES=os.path.join(rs, "projects")):
+                self.assertEqual(os.path.realpath(ap.costs_dir()),
+                                 os.path.realpath(os.path.join(expected, "projects", "claude-improvement")))
+
+    def test_a_review_on_vibe_does_not_make_a_claude_build_a_vibe_one(self):
+        def row(feature, stage, usd, account=ap.PRIMARY):
+            return {"time": "2026-12-30 10:00:00", "project": "widget", "feature": feature, "stage": stage,
+                    "account": account, "usd": usd, "findings": None}
+
+        claude = [row("a", "build", 2.0), row("a", "review", 0.5, ap.VIBE)]
+        self.assertEqual(ap.vibe_against_claude(claude, str), "")
+        table = ap.vibe_against_claude(claude + [row("b", "build", 1.0, ap.VIBE)], str)
+        self.assertRegex(table, r"claude\W+1\W+2\.5")
+        self.assertRegex(table, r"vibe\W+1\W+1\.0")
+
     def test_a_chat_of_another_account_adds_the_account_column_and_a_primary_only_file_keeps_its_columns(self):
         path = os.path.join(ap.costs_dir(), "autopilot-costs-desktop.csv")
         a = ap.cost_row(self.line("18 10:00:00", "widget-a", "c1", "build $1.00"), "desktop")
@@ -7503,6 +8001,311 @@ class BacklogOrderTests(unittest.TestCase):
         self.assertEqual(len(orders), 3, orders)
         for order in orders:
             self.assertIn("then those without a priority", order)
+
+
+class EnsureDotnetTests(unittest.TestCase):
+    """The detached run installs the SDK a repo's global.json pins before Vibe and again before its checks."""
+
+    def item(self, **extra):
+        return {"key": "k", "repo": "repo", "vibe": {"worktree": "/wt"}, **extra}
+
+    def script_in(self, root):
+        script = os.path.join(root, "addons", "vm", "ensure-dotnet.sh")
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        Path(script).write_text("#!/bin/bash\n", encoding="utf-8")
+        return script
+
+    def state(self):
+        return {"items": {}, "pending": [], "reported": {}, "inbox": []}
+
+    def held_item(self, root, phase):
+        last = {} if phase == "checks" else {"prompt": "p", "thinking": "high", "readonly": False, "resume": None}
+        return {"key": "k", "title": "K", "repo": "repo", "chat": {"id": "c1"}, "vibe": {
+            "runs": 1, "worktree": "/wt", "branch": "b", "checks": "exit 0", "firstSession": "s",
+            "phase": phase, "run": root, "last": last, "tokens": {"input": 0, "cached": 0, "output": 0}, "usd": 0}}
+
+    def test_the_workloads_line_of_the_notes_readme(self):
+        read = lambda p: "Builder checks: dotnet test\nBuilder workloads: `wasm-tools wasm-experimental`\n"
+        with unittest.mock.patch.object(ap, "own_repo", lambda repo: True), \
+                unittest.mock.patch.object(ap, "notes_readme", lambda repo: "README.md"), \
+                unittest.mock.patch.object(ap, "read", read):
+            self.assertEqual(ap.builder_workloads("repo"), ["wasm-tools", "wasm-experimental"])
+        with unittest.mock.patch.object(ap, "own_repo", lambda repo: True), \
+                unittest.mock.patch.object(ap, "notes_readme", lambda repo: "README.md"), \
+                unittest.mock.patch.object(ap, "read", lambda p: "Builder checks: dotnet test\n"):
+            self.assertEqual(ap.builder_workloads("repo"), [])
+        with unittest.mock.patch.object(ap, "own_repo", lambda repo: False):
+            self.assertEqual(ap.builder_workloads("repo"), [])  # a work repo has no notes README of ours
+
+    def test_no_installer_is_passed_on_windows_without_a_worktree_or_without_the_script(self):
+        with unittest.mock.patch.object(ap.os, "name", "nt"):
+            self.assertEqual(ap.vibe_dotnet_args(self.item()), [])
+        self.assertEqual(ap.vibe_dotnet_args({"key": "k", "repo": "repo"}), [])  # no worktree
+        root = tempfile.mkdtemp(prefix="rs-ensure-")
+        self.addCleanup(remove_tree, root)
+        with unittest.mock.patch.object(ap, "RS", root):  # no add-on script there
+            self.assertEqual(ap.vibe_dotnet_args(self.item()), [])
+
+    def test_the_script_and_workloads_are_passed_to_the_detached_run(self):
+        root = tempfile.mkdtemp(prefix="rs-ensure-")
+        self.addCleanup(remove_tree, root)
+        script = self.script_in(root)
+        with unittest.mock.patch.object(ap, "RS", root), \
+                unittest.mock.patch.object(ap, "builder_workloads", lambda repo: ["wasm-tools"]), \
+                unittest.mock.patch.object(ap.os, "name", "posix"):
+            args = ap.vibe_dotnet_args(self.item())
+        self.assertEqual(args, ["--ensure-dotnet", script, "--workload", "wasm-tools"])
+
+    def test_the_launch_forwards_the_installer_and_leaves_it_out_of_a_readonly_review(self):
+        root = tempfile.mkdtemp(prefix="rs-ensure-")
+        self.addCleanup(remove_tree, root)
+        script = self.script_in(root)
+        item = {"key": "k", "title": "K", "repo": "repo", "chat": {}, "vibe": {
+            "runs": 0, "worktree": "/wt", "branch": "b", "checks": "exit 0", "firstSession": None}}
+        spawned = []
+        with unittest.mock.patch.object(ap, "RS", root), \
+                unittest.mock.patch.object(ap, "builder_workloads", lambda repo: ["wasm-tools"]), \
+                unittest.mock.patch.object(ap.os, "name", "posix"), \
+                unittest.mock.patch.object(ap, "vibe_write_folders", lambda item: []), \
+                unittest.mock.patch.object(ap, "vibe_dir", lambda item: root), \
+                unittest.mock.patch.object(ap, "write", lambda *args: None), \
+                unittest.mock.patch.object(ap, "build_env", lambda: {}), \
+                unittest.mock.patch.object(ap, "measure_flag", lambda item: []), \
+                unittest.mock.patch.object(ap, "log", lambda text: None), \
+                unittest.mock.patch.object(ap, "spawn_detached",
+                                           lambda *args, **kwargs: spawned.append(args[0]) or ("0:0", False)):
+            ap.vibe_launch(item, "build", "p")
+            ap.vibe_launch(item, "review1", "p", readonly=True)
+        at = spawned[0].index("--ensure-dotnet")
+        self.assertEqual(spawned[0][at:at + 4], ["--ensure-dotnet", script, "--workload", "wasm-tools"])
+        self.assertNotIn("--ensure-dotnet", spawned[1])
+
+    def test_a_claude_build_uses_first_steps_not_the_detached_installer(self):
+        item = {"key": "k", "title": "K", "repo": "repo", "note": "note", "builder": "claude", "history": []}
+        chat = {"id": "c1", "sessionId": "s1", "cwd": "repo"}
+        with unittest.mock.patch.object(ap, "trust_clone", return_value=""), \
+                unittest.mock.patch.object(ap, "claude_bg", return_value=chat) as claude, \
+                unittest.mock.patch.object(ap, "start_vibe") as vibe, \
+                unittest.mock.patch.object(ap, "vibe_dotnet_args") as dotnet, \
+                unittest.mock.patch.object(ap, "lower_chat"), \
+                unittest.mock.patch.object(ap, "check_cwd"), \
+                unittest.mock.patch.object(ap, "usage_note"), \
+                unittest.mock.patch.object(ap, "account_of", return_value=ap.PRIMARY), \
+                unittest.mock.patch.object(ap, "claude_build_cause", return_value=None), \
+                unittest.mock.patch.object(ap, "write_item_json"), \
+                unittest.mock.patch.object(ap, "stage_prompt", return_value="p"), \
+                unittest.mock.patch.object(ap, "log"):
+            self.assertTrue(ap.start_stage(self.state(), item, "build"))
+        vibe.assert_not_called()
+        dotnet.assert_not_called()
+        claude.assert_called_once()
+
+    def test_a_failed_install_holds_the_step_instead_of_starting_a_checks_fix(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        item = self.held_item(tmp.name, "build")
+        state = self.state()
+        Path(tmp.name, "exit.json").write_text(json.dumps({
+            "kind": "ensure-dotnet", "exit": None, "ensurePhase": "before-vibe",
+            "error": "ensure-dotnet failed (exit 1): boom",
+            "checks": {"ran": False}, "problems": [], "denied": []}), encoding="utf-8")
+        with unittest.mock.patch.object(ap, "keep_peak", lambda *args: None), \
+                unittest.mock.patch.object(ap, "log", lambda text: None), \
+                unittest.mock.patch.object(ap, "vibe_next") as next_run:
+            ap.vibe_step(state, item, False)
+        self.assertIn("the SDK its global.json pins could not be installed", item["held"])
+        self.assertIn("ensure-dotnet failed (exit 1): boom", item["held"])
+        self.assertEqual(item["vibe"]["queued"]["phase"], "build")  # your answer tries this launch again
+        self.assertTrue(item["vibe"]["holdRetry"])
+        next_run.assert_not_called()
+        self.assertEqual(state["pending"], [])  # no failover to Claude
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["HELD"])
+
+    def test_a_failed_install_after_vibe_saves_the_result_and_queues_only_checks(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        item = self.held_item(tmp.name, "build")
+        state = self.state()
+        Path(tmp.name, "exit.json").write_text(json.dumps({
+            "kind": "ensure-dotnet", "exit": 0, "ensurePhase": "after-vibe",
+            "error": "ensure-dotnet failed (exit 1): boom", "checks": {"ran": False}, "problems": [], "denied": []}),
+            encoding="utf-8")
+        with unittest.mock.patch.object(ap, "keep_peak", lambda *args: None), \
+                unittest.mock.patch.object(ap, "log", lambda text: None), \
+                unittest.mock.patch.object(ap, "vibe_next") as next_run:
+            ap.vibe_step(state, item, False)
+        self.assertEqual(item["vibe"]["queued"]["savedResult"], True)
+        self.assertNotIn("phase", item["vibe"]["queued"])
+        self.assertEqual(item["vibe"]["dotnetSaved"]["run"], tmp.name)
+        self.assertEqual(item["vibe"]["dotnetSaved"]["phase"], "build")
+        self.assertEqual(item["vibe"]["dotnetSaved"]["last"]["prompt"], "p")
+        next_run.assert_not_called()
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["HELD"])
+
+    def test_a_failed_saved_result_replace_keeps_the_original_json(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        item = self.held_item(tmp.name, "build")
+        item["vibe"]["dotnetSaved"] = {k: item["vibe"].get(k) for k in
+                                      ("run", "phase", "last", "pid", "startedAt", "session")}
+        original = {"kind": "ensure-dotnet", "exit": 0, "ensurePhase": "after-vibe",
+                    "error": "boom", "checks": {"ran": False}, "problems": []}
+        path = Path(tmp.name, "exit.json")
+        path.write_text(json.dumps(original), encoding="utf-8")
+        ex = {"checks": {"ran": True, "ok": True, "tail": ""}, "ended": "later"}
+        with unittest.mock.patch.object(ap.os, "replace", side_effect=OSError("simulated replace failure")), \
+                unittest.mock.patch.object(ap, "vibe_step") as step:
+            with self.assertRaises(OSError):
+                ap.vibe_dotnet_saved(self.state(), item, ex)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
+        self.assertIn("dotnetSaved", item["vibe"])
+        step.assert_not_called()
+
+    def test_a_restored_result_with_a_problem_keeps_its_output_copies(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        item = self.held_item(tmp.name, "build")
+        item["vibe"]["dotnetSaved"] = {k: item["vibe"].get(k) for k in
+                                      ("run", "phase", "last", "pid", "startedAt", "session")}
+        original = {"kind": "ensure-dotnet", "exit": 0, "ensurePhase": "after-vibe", "error": "boom",
+                    "checks": {"ran": False}, "problems": ["boom"]}
+        Path(tmp.name, "exit.json").write_text(json.dumps(original), encoding="utf-8")
+        for name in ("session", "subagents"):
+            Path(tmp.name, name).mkdir()
+        ex = {"checks": {"ran": True, "ok": True, "tail": ""}, "ended": "later"}
+        with unittest.mock.patch.object(ap, "vibe_step") as step:
+            ap.vibe_dotnet_saved(self.state(), item, ex)
+        saved = json.loads(Path(tmp.name, "exit.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["kind"], saved["problems"]), ("ok", ["boom"]))
+        self.assertTrue(Path(tmp.name, "session").is_dir())
+        self.assertTrue(Path(tmp.name, "subagents").is_dir())
+        step.assert_called_once()
+
+    def test_a_failed_install_before_checks_alone_holds_the_checks_for_retry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        item = self.held_item(tmp.name, "checks")
+        item["vibe"]["measured"] = tmp.name
+        state = self.state()
+        Path(tmp.name, "exit.json").write_text(json.dumps({
+            "kind": "ensure-dotnet", "exit": None, "ensurePhase": "checks",
+            "error": "ensure-dotnet failed (exit 1): boom", "checks": {"ran": False}}),
+            encoding="utf-8")
+        with unittest.mock.patch.object(ap, "log", lambda text: None), \
+                unittest.mock.patch.object(ap, "vibe_next") as next_run:
+            ap.vibe_checked(state, item)
+        self.assertIn("the SDK its global.json pins could not be installed", item["held"])
+        self.assertNotIn("phase", item["vibe"]["queued"])  # no arguments: vibe_next runs the checks again
+        self.assertTrue(item["vibe"]["holdRetry"])
+        next_run.assert_not_called()
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["HELD"])
+
+
+class SavedAnswerTests(unittest.TestCase):
+    """Ask answers in `projects/{project}/answers/`."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="answers-")
+        self.addCleanup(remove_tree, self.folder)
+        projects = Path(ap.RS) / "projects"
+        for name, value in (("ITEMS", os.path.join(self.folder, "items")), ("NOTES", os.path.join(self.folder, "notes")),
+                            ("project_links", lambda: {"widget": [projects / "widget"]}),
+                            ("stop_chat", lambda *a: None), ("release_on", lambda key: None)):
+            self.addCleanup(setattr, ap, name, getattr(ap, name))
+            setattr(ap, name, value)
+        self.answers = os.path.join(ap.NOTES, "widget", "answers")
+
+    def ask(self, key="widget-ask-why", repo="Widget", stage="ask", **extra):
+        item = {"key": key, "title": "Why it flashes", "repo": os.path.join(self.folder, repo), "stage": stage,
+                "question": "Why does it flash?", "chat": {"id": "0000000a"}, **extra}
+        os.makedirs(os.path.join(ap.ITEMS, key), exist_ok=True)
+        ap.write_item_json(item)
+        return item
+
+    def answer(self, item, text, name="answer.md"):
+        path = ap.item_file(item["key"], name)
+        ap.write(path, text)
+        return path
+
+    def state(self, *items):
+        return {"items": {i["key"]: i for i in items}, "pending": [], "reported": {}, "inbox": []}
+
+    def saved(self):
+        files = sorted(os.listdir(self.answers))
+        self.assertEqual(len(files), 1)
+        return files[0], Path(self.answers, files[0]).read_text(encoding="utf-8")
+
+    def test_an_answer_and_its_follow_up_go_in_one_file(self):
+        item = self.ask()
+        state = self.state(item)
+        ap.answered(state, item, self.answer(item, "The theme loads late."))
+        item.update(stage="ask", question="And on Chrome?")
+        ap.answered(state, item, self.answer(item, "Not there."))
+        name, text = self.saved()
+        self.assertEqual(name, f"{datetime.now():%Y%m%d}-why-it-flashes.md")
+        self.assertTrue(text.startswith("# Why it flashes\n"))
+        order = [text.index(part) for part in ("Why does it flash?", "The theme loads late.", "And on Chrome?",
+                                               "Not there.")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["ANSWER", "ANSWER"])
+
+    def test_the_same_answer_is_saved_once(self):
+        item = self.ask()
+        path = self.answer(item, "Once.")
+        for _ in range(2):
+            ap.answered(self.state(item), item, path)
+        self.assertEqual(self.saved()[1].count("Once."), 1)
+
+    def test_a_quoted_open_step_in_an_answer_is_no_step_of_mine(self):
+        item = self.ask()
+        ap.answered(self.state(item), item, self.answer(item, "## Open steps\n\n- due 2026-12-01 09:00 · an example"))
+        self.assertEqual(ap.read_open_steps(), [])
+
+    def test_an_ask_on_a_work_repo_is_not_saved(self):
+        item = self.ask(repo="SomeWorkRepo")
+        state = self.state(item)
+        ap.answered(state, item, self.answer(item, "Work data."))
+        self.assertFalse(os.path.exists(ap.NOTES))
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["ANSWER"])
+
+    def test_a_save_that_fails_gives_one_note_and_the_answer_still_comes(self):
+        item = self.ask()
+        state = self.state(item)
+        path = self.answer(item, "Text.")
+        with unittest.mock.patch.object(ap, "replace_text", side_effect=OSError("disk full")):
+            ap.answered(state, item, path)
+        self.assertEqual(item["stage"], "answered")
+        self.assertEqual([e["kind"] for e in state["inbox"]], ["NOTE", "ANSWER"])
+        self.assertIn("disk full", state["inbox"][0]["text"])
+
+    def test_old_answers_are_saved_once(self):
+        old = self.ask(key="widget-ask-old", title="Old one")
+        self.answer(old, "First.", "answer-1.md")
+        self.answer(old, "Second.")
+        running = self.ask(key="widget-ask-running", title="Still at work")
+        self.answer(running, "Half written.")
+        work = self.ask(key="work-ask-x", repo="SomeWorkRepo")
+        self.answer(work, "Work data.")
+        state = self.state(running)
+        ap.save_old_answers(state)
+        _, text = self.saved()
+        self.assertLess(text.index("First."), text.index("Second."))
+        self.assertIn("(this question was not kept)", text)
+        self.assertNotIn("Half written.", text)
+        self.assertNotIn("Work data.", text)
+        self.assertTrue(state["answersSaved"])
+        self.answer(old, "Later.")
+        ap.save_old_answers(state)
+        self.assertNotIn("Later.", self.saved()[1])
+
+    def test_old_answers_are_tried_again_after_a_failure(self):
+        self.answer(self.ask(), "Text.")
+        state = self.state()
+        with unittest.mock.patch.object(ap, "replace_text", side_effect=OSError("disk full")):
+            ap.save_old_answers(state)
+        self.assertNotIn("answersSaved", state)
+        ap.save_old_answers(state)
+        self.assertIn("Text.", self.saved()[1])
 
 
 if __name__ == "__main__":

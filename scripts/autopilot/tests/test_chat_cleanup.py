@@ -1,5 +1,7 @@
 """Tests of scripts/chat_cleanup.py, which removes old background chats for the autopilot, and of the loop's call of it. A
 stand-in takes the place of `claude rm`; the chats, repos and commits are synthetic, in a temp folder (git needs files)."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json

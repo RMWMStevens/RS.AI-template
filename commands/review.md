@@ -39,8 +39,9 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 
 - `{RS}` is the folder on the first line of `~/.claude/rules/rs-ai/core.md`.
 - Later rounds add `--since {sha}`, `--round {n}` and `--previous "{report of the round before}"`.
-- Add `--important "{why}"` for changes to the merge or revert code in `autopilot.py`, or when I ask for Claude.
+- Add `--important "{why}"` for changes to the merge or revert code in `autopilot_body.py`, or when I ask for Claude.
 - Add `--claude "{why}"` for a text change that needs Claude.
+- Output `Refused`: this computer is interactive only. Keep the PR a draft and tell me its review waits for a computer that is allowed to run it.
 - Exit code 3 means still running: run the `--wait` line it prints. Put no shell `timeout` around it, as that kills the reviewer it started.
 - Then read the report file it names.
 - Output `NO REVIEW`: tell me the change is unreviewed.
@@ -53,6 +54,7 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 - Pass it:
   - target, head, base and note path
   - for changed screens, the mockup and built picture paths of each pair: from `screens.json` in the autopilot's feature folder, else the note's `Screens:` part plus your own picture
+  - for a diff with an EF Core migration, the names of the generated files that `agents/reviewer.md` → Read the change leaves out (the reviewer may open them)
   - for `since`, the previous findings, one line each (facts, not opinion)
 - Do not share your own view of the change. The value of the review is its independence.
 - Wait for the result within the same turn. A subagent may go to the background even if you asked for the foreground. Ending the turn can lose its answer, and an unattended stage chat would count the stage as finished.

@@ -7,6 +7,8 @@ Vibe's hook input and output are described in the adapter's docstring (read from
 Run from the RS.AI folder:  python hooks/tests/run_parallel.py
 """
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -99,6 +101,9 @@ class AllowsAndDenies(unittest.TestCase):
         for tool in ("bash_stdin", "git_bash_stdin", "powershell_stdin"):
             with self.subTest(tool=tool):
                 self.assertIn("PID", denied(run(call(tool, {"text": "killall node\n"})))["reason"])
+                # That shell can stand in another folder than the call, so a relative delete is not allowed
+                self.assertIn("cannot be read",
+                              denied(run(call(tool, {"text": own_home.unmarked("DELETE-rm -rf build\n")})))["reason"])
         for tool_input in ({"text": "ls\n"}, {"processId": "p", "control": ["ctrl_c"]},
                            {"processId": "p", "text": None, "control": ["enter"]}):
             with self.subTest(tool_input=tool_input):
@@ -110,10 +115,23 @@ class AllowsAndDenies(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, b""))
 
     def test_tools_the_checks_do_not_cover_pass(self):
-        for tool in ("file_system.read_file", "grep", "skill.read", "agents.spawn", "mcp_server_tool", "mcp_x.bash",
+        for tool in ("web_search", "skill.read", "agents.spawn", "mcp_server_tool", "mcp_x.bash",
                      "mcp_x.edit"):  # an MCP tool whose name ends in a guarded name is not that tool
             with self.subTest(tool=tool):
                 result = run(call(tool, {"path": "x"}))
+                self.assertEqual((result.returncode, result.stdout), (0, b""))
+
+    def test_a_read_or_search_of_a_sign_in_file_is_denied(self):
+        key = os.path.join(os.path.expanduser("~"), ".ssh", "id_ed25519")
+        for tool, args in (("file_system.read_file", {"file_path": key}), ("read_file", {"file_path": key}),
+                           ("grep", {"pattern": "x", "path": os.path.dirname(key)}),
+                           ("file_system.bash", {"command": "cat ~/.ssh/id_ed25519"})):
+            with self.subTest(tool=tool):
+                self.assertIn("sign-in file", denied(run(call(tool, args)))["reason"])
+        for tool, args in (("read_file", {"file_path": os.path.join(ROOT, "README.md")}),
+                           ("grep", {"pattern": "x", "path": os.path.join(ROOT, "hooks")})):
+            with self.subTest(tool=tool):
+                result = run(call(tool, args))
                 self.assertEqual((result.returncode, result.stdout), (0, b""))
 
 
@@ -162,6 +180,62 @@ class FailsClosed(unittest.TestCase):
         self.assertIn("does not map", answer["reason"])
 
 
+class CallFolderTests(unittest.TestCase):
+    """A shell call may name its own start folder (`cwd`). The checks read the command from there too, and the chat's folder
+    stays the project a delete may take from."""
+
+    SHELL_TOOLS = ("file_system.bash", "bash", "git_bash", "process.start", "powershell")
+
+    def setUp(self):
+        top = tempfile.TemporaryDirectory(prefix="rs-vibe-cwd-", ignore_cleanup_errors=True)
+        self.addCleanup(top.cleanup)
+        self.project, self.other = os.path.join(top.name, "project"), os.path.join(top.name, "other")
+        for repo in (self.project, self.other):
+            subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        os.makedirs(os.path.join(self.project, "sub"))
+
+    def answer(self, tool, command, cwd=None):
+        tool_input = {"command": own_home.unmarked(command)} | ({} if cwd is None else {"cwd": cwd})
+        result = run(call(tool, tool_input) | {"cwd": self.project})
+        return denied(result)["reason"] if result.stdout else None
+
+    def delete(self, tool):
+        return "DELETE-Remove-Item -Recurse build" if tool == "powershell" else "DELETE-rm -rf build"
+
+    def test_a_delete_in_another_folder_is_denied_and_one_in_the_project_passes(self):
+        for tool in self.SHELL_TOOLS:
+            with self.subTest(tool=tool):
+                self.assertIn("outside this project", self.answer(tool, self.delete(tool), self.other))
+                self.assertIn("outside this project", self.answer(tool, self.delete(tool), "../other"))
+                for cwd in (None, "", self.project, "sub", os.path.join(self.project, "sub")):
+                    self.assertIsNone(self.answer(tool, self.delete(tool), cwd), cwd)
+
+    def test_a_start_folder_that_cannot_be_read_is_denied(self):
+        for cwd in (os.path.join(self.project, "gone"), os.path.join(self.project, ".git", "HEAD"), 7, ["x"]):
+            for tool in self.SHELL_TOOLS:
+                with self.subTest(tool=tool, cwd=cwd):
+                    self.assertIn("names a start folder (`cwd`) that the checks cannot read", self.answer(tool, "git status", cwd))
+
+    def test_what_the_chats_folder_denies_stays_denied_in_another_folder(self):
+        self.assertIn("outside this project", self.answer("bash", "DELETE-rm -rf ../other/build", os.path.join(self.project, "sub")))
+
+    def test_the_git_guard_reads_the_named_folder_too(self):
+        git = ["git", "-C", self.other, "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        for args in (["commit", "-q", "--allow-empty", "-m", "x"], ["checkout", "-q", "-b", "work"],
+                     ["commit", "-q", "--allow-empty", "-m", "only here"], ["checkout", "-q", "main"]):
+            subprocess.run(git + args, check=True)
+        self.assertIsNone(self.answer("bash", "git branch -D work"))  # the project has no such branch
+        self.assertIsNotNone(self.answer("bash", "git branch -D work", self.other))
+
+    def test_a_builder_run_reads_a_script_of_the_named_folder(self):
+        for folder, text in ((self.project, "git status\n"), (self.other, "git push origin main\n")):
+            with open(os.path.join(folder, "send.sh"), "w", encoding="utf-8") as f:
+                f.write(text)
+        with mock.patch.dict(os.environ, RS_VIBE_BUILDER="1"):
+            self.assertIsNone(self.answer("bash", "bash send.sh"))
+            self.assertIn("push", self.answer("bash", "bash send.sh", self.other))
+
+
 class SameChecksAsClaude(unittest.TestCase):
     """The adapter sends the Claude checks the input they know: Claude's tool names and `tool_input` keys."""
 
@@ -189,7 +263,7 @@ class SameChecksAsClaude(unittest.TestCase):
 
     def test_the_adapter_runs_the_same_checks_as_settings_json(self):
         runner = load(os.path.join(ROOT, "hooks", "check-write-edit.py"), "check_write_edit")
-        self.assertEqual(set(runner.GROUPS), {"write-edit", "shell"})
+        self.assertEqual(set(runner.GROUPS), {"write-edit", "shell", "read"})
         template = json.loads(read(os.path.join(ROOT, "settings", "settings.template.json")))
         wired = [hook["args"][-1] for group in template["hooks"]["PreToolUse"] for hook in group["hooks"]
                  if any("check-write-edit.py" in arg for arg in hook.get("args", []))]
@@ -207,8 +281,11 @@ class HooksToml(unittest.TestCase):
         with mock.patch.object(self.setup, "RS_POSIX", "C:/Dev/RS.AI"):
             text = self.setup.render_vibe_hooks()
         hooks = tomllib.loads(text)["hooks"]
-        self.assertEqual(len(hooks), 1)
-        hook = hooks[0]
+        self.assertEqual(len(hooks), 2)
+        hook, fresh = hooks
+        self.assertEqual((fresh["type"], fresh["command"]), ("pre_agent", "python -I 'C:/Dev/RS.AI/hooks/fresh-code.py'"))
+        self.assertEqual(set(fresh), {"name", "type", "match", "command", "timeout", "description"})  # no strict: no guard
+        self.assertEqual(fresh["match"], "main")  # a subagent's turns do not check
         self.assertEqual((hook["type"], hook["strict"]), ("pre_tool", True))
         self.assertNotIn("match", hook)  # a wrong spelling would silently never fire
         self.assertEqual(set(hooks[0]), {"name", "type", "command", "strict", "timeout", "description"})  # HookConfig fields

@@ -1,10 +1,15 @@
 """
 Runs a group of check scripts in one Python process, which is much faster than one process each.
 
-Usage: check-write-edit.py [write-edit|shell], with the hook input JSON on stdin.
+Usage: check-write-edit.py [write-edit|shell|read], with the hook input JSON on stdin.
 
 Each check stays a script of its own: it runs here as __main__, with fresh streams.
-Exit 2 means a check blocked. Exit 1 means a check failed.
+Exit 2 means a check blocked. Exit 1 means a check failed. With exit 0, stderr holds what the checks wrote there.
+
+A stage chat of the RS Autopilot has `RS_CHAT_STAGE` in its environment (`chat_settings` in autopilot_body.py sets it).
+There the shell and write-edit groups also run the autopilot's guard, so one process does both: the chat's settings name
+the same hook handler as yours, and Claude Code runs a handler that two settings files define only once. `run_group`
+leaves the guard out, because Vibe calls it and has guard rules of its own.
 
 This file imports no sibling module, so it works next to any set of checks.
 """
@@ -27,8 +32,16 @@ GROUPS = {
     ],
     "shell": [
         "check-destructive-git.py",
+        "check-deletes.py",
+        "check-unattended.py",
+        "check-secret-reads.py",
+    ],
+    "read": [  # the Read and Grep tools
+        "check-secret-reads.py",
     ],
 }
+GUARD = os.path.join(os.path.dirname(HOOKS_DIR), "scripts", "autopilot", "hooks", "guard.py")
+GUARDED_GROUPS = ("shell", "write-edit")  # the guard judges the calls of these tools too
 
 
 class _Capture(io.BytesIO):
@@ -43,8 +56,8 @@ def _text_writer(buffer, errors):
     return io.TextIOWrapper(buffer, encoding="utf-8", errors=errors, write_through=True)
 
 
-def run_check(path: str, payload: bytes) -> tuple[int, bytes, bytes]:
-    """Returns the exit code, stdout and stderr of one check script run on this input."""
+def run_check(path: str, payload: bytes, args: tuple = ()) -> tuple[int, bytes, bytes]:
+    """Returns the exit code, stdout and stderr of one check script run on this input, with these arguments."""
     path = os.path.abspath(path)
     out, err = _Capture(), _Capture()
     # This list holds the streams, so that a check which replaces one does not close it.
@@ -60,7 +73,7 @@ def run_check(path: str, payload: bytes) -> tuple[int, bytes, bytes]:
     saved_argv, saved_path = sys.argv, sys.path[:]
     saved_main = sys.modules.get("__main__")
     sys.stdin, sys.stdout, sys.stderr = streams
-    sys.argv = [path]
+    sys.argv = [path, *args]
     sys.modules["__main__"] = module
     code = 0
     try:
@@ -112,13 +125,15 @@ def _merge(answers):
 
 def run_group(group: str, payload: bytes) -> tuple[int, bytes, bytes]:
     """Runs every check of a group. Returns the combined exit code, stdout and stderr."""
-    blocks, failures, answers = [], [], []
+    blocks, failures, notes, answers = [], [], [], []
     for name in GROUPS[group]:
         code, out, err = run_check(os.path.join(HOOKS_DIR, name), payload)
         if code == 2:
             blocks.append(err)
         elif code != 0:
             failures.append(f"{name} failed with exit code {code}:\n".encode() + err)
+        else:
+            notes.append(err)  # a check that lets the call pass may still have something to say
         if out.strip():
             try:
                 answer = json.loads(out.decode("utf-8"))
@@ -129,7 +144,25 @@ def run_group(group: str, payload: bytes) -> tuple[int, bytes, bytes]:
                 shown = out.decode("utf-8", "replace").strip()[:500]
                 failures.append(f"{name} printed output that is not hook JSON: {shown}".encode())
     final = 2 if blocks else 1 if failures else 0
-    return final, _merge(answers), b"\n".join(blocks + failures)
+    message = b"\n".join(blocks + failures) if final else b"".join(notes)
+    return final, _merge(answers), message
+
+
+def run_guard(payload: bytes):
+    """Returns the exit code and stderr of the autopilot's guard, or None outside a stage chat."""
+    stage = os.environ.get("RS_CHAT_STAGE")
+    if stage is None:
+        return None
+    # The feature's folder is {autopilot folder}/items/{key}.
+    item = os.environ.get("RS_STAGE_ITEM", "")
+    items, key = os.path.split(os.path.normpath(item))
+    if not stage or not key or os.path.basename(items) != "items":
+        message = (f"BLOCKED by the RS Autopilot guard: this chat's environment names the stage {stage!r}, but "
+                   f"RS_STAGE_ITEM is {item!r}, which is no feature's folder. The guard cannot judge the call. "
+                   "End the turn and say so.\n")
+        return 2, message.encode("utf-8")
+    code, _, err = run_check(GUARD, payload, (key, os.path.dirname(items), stage))
+    return code, err
 
 
 def main():
@@ -138,7 +171,18 @@ def main():
         valid = ", ".join(GROUPS)
         print(f"check-write-edit.py: unknown group '{group}'. Use one of: {valid}.", file=sys.stderr)
         return 1
-    code, out, err = run_group(group, sys.stdin.buffer.read())
+    payload = sys.stdin.buffer.read()
+    # The guard runs first, so that no check can change what it sees.
+    guard = run_guard(payload) if group in GUARDED_GROUPS else None
+    code, out, err = run_group(group, payload)
+    if guard:
+        guard_code, guard_err = guard
+        if guard_code == 0:
+            err = guard_err + err
+        else:
+            # With code 0, `err` holds only notes, and a block leaves those out.
+            err = guard_err + (err if code else b"")
+            code = 2 if 2 in (guard_code, code) else 1
     sys.stdout.buffer.write(out)
     sys.stderr.buffer.write(err)
     return code

@@ -1,5 +1,7 @@
 """Tests of scripts/vibe_plan.py, the reader of Vibe's plan usage for the status line, against a fake `vibe-acp`
 (fake_vibe_acp.py), and of the loop's call of it. Every text and number is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import subprocess

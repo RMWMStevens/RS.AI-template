@@ -136,6 +136,17 @@
     ],
     "PreToolUse": [
       {
+        "matcher": "Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["-I", "{RS}/hooks/check-write-edit.py", "read"],
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit",
         "hooks": [
           {
@@ -173,7 +184,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ". \"{RS}/hooks/bell.sh\"",
+            "command": "[ \"$BASH_VERSION\" ] || exec bash \"{RS}/hooks/bell.sh\"; . \"{RS}/hooks/bell.sh\"",
             "timeout": 5
           }
         ]
@@ -184,7 +195,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ". \"{RS}/hooks/bell.sh\"",
+            "command": "[ \"$BASH_VERSION\" ] || exec bash \"{RS}/hooks/bell.sh\"; . \"{RS}/hooks/bell.sh\"",
             "timeout": 5
           }
         ]
@@ -196,7 +207,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ". \"{RS}/hooks/bell.sh\"",
+            "command": "[ \"$BASH_VERSION\" ] || exec bash \"{RS}/hooks/bell.sh\"; . \"{RS}/hooks/bell.sh\"",
             "timeout": 5
           }
         ]
@@ -207,25 +218,33 @@
         "hooks": [
           {
             "type": "command",
-            "command": ". \"{RS}/hooks/time-context.sh\" UserPromptSubmit",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": ". \"{RS}/hooks/time-context.sh\"",
+            "command": "[ \"$BASH_VERSION\" ] || exec bash \"{RS}/hooks/time-context.sh\" UserPromptSubmit; . \"{RS}/hooks/time-context.sh\" UserPromptSubmit",
             "timeout": 5
           }
         ]
       },
       {
-        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": ["-I", "{RS}/hooks/fresh-code.py"],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$BASH_VERSION\" ] || exec bash \"{RS}/hooks/time-context.sh\" PostToolBatch; . \"{RS}/hooks/time-context.sh\" PostToolBatch",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "hooks": [
           {
             "type": "command",

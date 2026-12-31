@@ -7,10 +7,11 @@ phone scripts under projects/ take.
     python phone_lock.py status
 
 The holder line written here names the chat and its process (CLAUDE_CODE_SESSION_ID, CLAUDE_PID; scripts/vibe_run.py
-gives a Vibe run its own two), with the time that process started. It does not start with a number, so those scripts, which take over a lock that starts with the number of a gone process, leave it
-alone. A lock is stale only when the process its line names is gone. A phone script takes the lock itself: release it
-before you run one. hooks/check-destructive-git.py blocks `adb install`, `adb uninstall` and `adb shell am broadcast`
-while another chat holds it."""
+gives a Vibe run its own two), with the time that process started. It does not start with a number, so those scripts,
+which take over a lock that starts with the number of a gone process, leave it alone. `take` refuses a process that is
+gone or whose start time cannot be read. A lock is stale only when the process its line names is gone. A phone script
+takes the lock itself: release it before you run one. hooks/check-destructive-git.py blocks `adb install`, `adb uninstall`
+and `adb shell am broadcast` while another chat holds it."""
 import argparse
 import importlib.util
 import os
@@ -68,19 +69,25 @@ def git_bash():
 
 
 def msys_alive(pid):
-    """True when Git Bash still knows the pid, as `$$` in a .sh script gives it, or when that cannot be asked."""
+    """True when Git Bash still knows the pid, as `$$` in a .sh script gives it, or when that cannot be asked. Only Windows
+    has such pids of its own."""
+    if os.name != "nt":
+        return False
     bash = git_bash()
     if not bash:
         return True
+    pid = int(pid)
     try:
-        return subprocess.run([bash, "-c", f"kill -0 {int(pid)}"], capture_output=True, timeout=20).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        checked = subprocess.run([bash, "-c", f"echo $$; kill -0 {pid}"], capture_output=True, text=True, timeout=20)
+        # A new probe can reuse the holder's pid; kill -0 then checks the probe itself.
+        return checked.returncode == 0 and int(checked.stdout.splitlines()[0]) != pid
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         return True
 
 
 def gone(line):
     """True only when the process the line names is gone. A line that names none keeps the phone."""
-    if m := re.match(r"chat \S+ pid (\d+(?::\d+)?) ", line):
+    if m := re.match(r"chat \S+ pid (\d+(?::[\w-]+)?) ", line):
         return not autopilot().pid_alive(m[1])
     if m := re.match(r"(\d+) ", line):  # a phone script: a Windows pid (.mjs) or a Git Bash one (.sh)
         return not autopilot().pid_alive(m[1]) and not msys_alive(int(m[1]))
@@ -102,8 +109,8 @@ def remove_stale(line):
     return True
 
 
-def take(session, pid, what=""):
-    """Takes the lock. Returns None, or the holder line of the chat that keeps it."""
+def take(session, token, what=""):
+    """Takes the lock with the chat's process token. Returns None, or the holder line of the chat that keeps it."""
     while True:
         line = holder()
         if line is None:
@@ -112,7 +119,7 @@ def take(session, pid, what=""):
             except FileExistsError:
                 continue
             with open(os.path.join(LOCK, "holder"), "w", encoding="utf-8", newline="\n") as f:
-                f.write(f"chat {session} pid {autopilot().proc_token(int(pid))} in {os.getcwd().replace(os.sep, '/')} since "
+                f.write(f"chat {session} pid {token} in {os.getcwd().replace(os.sep, '/')} since "
                         f"{datetime.now().astimezone().isoformat(timespec='seconds')}{': ' + what if what else ''}\n")
             return None
         if is_mine(line, session):
@@ -152,9 +159,14 @@ def main(argv):
             print(f"Not released, the phone is held by: {line or 'a lock with no holder line'}", file=sys.stderr)
             return 1
         return 0
+    born = autopilot().proc_token(int(pid))
+    if born == str(int(pid)):
+        print(f"NOT taken: process {pid} is not running or its creation time cannot be read. "
+              "Run this from the chat that uses the phone.", file=sys.stderr)
+        return 1
     started, told = time.monotonic(), None
     while True:
-        other = take(session, pid, args.what)
+        other = take(session, born, args.what)
         if other is None:
             print("Took the phone. Release it when you are done: python phone_lock.py release")
             return 0

@@ -10,6 +10,7 @@ Claude merges only in repos of the GitHub account in `settings/github-owner.txt`
 2. Any chat the user works in (not an RS Autopilot stage chat) may merge a PR it opened, with `gh pr merge --merge --match-head-commit {sha}` at the commit where its review finished, when all of this holds:
    - every finding is fixed;
    - its checks pass (a repo without checks passes);
+   - in RS.AI, only while the Windows test is on (no `settings/windows-test.off`), when it changes a file that is not `.md`: the commit status `Windows test` on its head is `success` (`addons/windows-test/README.md`); no status yet is not a pass, so wait for it;
    - it holds no step only the user can do without which the live site or app does not run well (an optional step holds nothing);
    - it, its deploy and any job it adds that runs by itself rewrite or delete no stored data, unless the user approved that change (the note's `Stored data:` line);
    - in RS.AI: the user did not say that the user merges its PRs;

@@ -1,7 +1,7 @@
 """`subprocess.run` with a timeout that works when the program has started children, such as git with its remote helper
 or an alias. `subprocess.run` ends only the program itself, then waits for its output, which stays open until the last
 child ends. Loaded by path (scripts/vibe_run.py, scripts/vibe_plan.py, scripts/vibe_update.py, scripts/chat_cleanup.py,
-scripts/autopilot/autopilot.py, hooks/check-destructive-git.py, hooks/me-sync.py, setup.py), because `python -I` puts no
+scripts/autopilot/autopilot_body.py, hooks/check-destructive-git.py, hooks/me-sync.py, setup.py), because `python -I` puts no
 script folder on the import path.
 """
 import contextlib

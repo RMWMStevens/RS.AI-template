@@ -83,6 +83,7 @@ WRITE_5M, WRITE_1H = 1.25, 2.0  # cache write price as a multiple of the input p
 FAST_FACTOR = 2.0  # every model with a fast mode costs twice the standard price in it
 WEB_SEARCH_USD = 0.01  # per search
 COLD_WRITE_TOKENS = 20_000  # a write this big, larger than the cache read, rebuilt the cache
+KEEP_REPORTS = 60  # days a full report stays in --out-dir
 IDLE_GAP_SECONDS = 300  # a rebuild after this long without a call counts as "after an idle gap" (the shortest cache life)
 COLD_CAUSES = ("first call", "after compaction", "after an idle gap", "other")
 
@@ -362,7 +363,7 @@ class Work:
 
 def vibe_usage():
     """Returns the module of scripts/vibe-usage.py, loaded by path like that script loads vibe_store.py."""
-    path = Path(__file__).resolve().parents[2] / "scripts" / "vibe-usage.py"
+    path = Path(__file__).resolve().parent / "vibe-usage.py"
     spec = importlib.util.spec_from_file_location("vibe_usage", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -402,7 +403,7 @@ def vibe_work_seconds(folder, read_json):
 
 def autopilot_steps():
     """Returns {Vibe chat id: kind} from the exit.json of each autopilot Vibe step: a build or fix step is build (or
-    change), a review step is review."""
+    change), a review step is review. A Vibe check counts for the stage that started it."""
     home = os.environ.get("RS_AUTOPILOT_HOME") or str(Path.home() / ".rs-autopilot")
     steps = {}
     for folder in sorted(Path(home, "items").glob("*/vibe")):
@@ -425,6 +426,14 @@ def autopilot_steps():
             sys.exit(f"error: cannot read {path} ({exc}): the autopilot's Vibe exit.json changed, update autopilot_steps in this script.")
         if data.get("sessionId"):
             steps[data["sessionId"]] = "review (stage)"
+    for path in sorted(Path(home, "vibe-checks").glob("*/*/run/exit.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"error: cannot read {path} ({exc}): the autopilot's Vibe exit.json changed, update autopilot_steps in this script.")
+        if data.get("sessionId"):
+            stage = path.parts[-3].split("-")[2]  # the run's folder: {date}-{time}-{stage}-{name}-{random}
+            steps[data["sessionId"]] = f"{stage} (stage)"
     return steps
 
 
@@ -715,6 +724,10 @@ def collect(args):
     stem.with_suffix(".json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     markdown = render(report)
     stem.with_suffix(".md").write_text(markdown, encoding="utf-8")
+    oldest = f"{datetime.now() - timedelta(days=KEEP_REPORTS):%Y%m%d}"
+    for old in out_dir.glob(f"*-{args.device}.*"):  # they name folders and chats, so they do not stay for good
+        if re.fullmatch(rf"\d{{8}}-{re.escape(args.device)}\.(?:json|md)", old.name) and old.name[:8] < oldest:
+            old.unlink()
     for day, d in report["per_day"].items():  # short, so a chat that runs it reads little
         print(f"{day}: {money(d['total']['usd'])}, {d['total']['requests']} requests")
     print(f"Oldest reply in the chats read: {first_reply}. Written: {stem.with_suffix('.json')} and .md\n")
@@ -989,7 +1002,7 @@ def main():
     {"collect": collect, "compare": compare, "history": history}[args.command](args)
 
 
-for _addon in sorted((Path(__file__).resolve().parents[2] / "addons").glob("*/claude_usage.py")):
+for _addon in sorted((Path(__file__).resolve().parents[1] / "addons").glob("*/claude_usage.py")):
     exec(compile(_addon.read_text(encoding="utf-8"), str(_addon), "exec"), globals())
 
 

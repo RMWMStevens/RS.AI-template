@@ -13,7 +13,9 @@ When I ask you to set RS.AI up (or `~/.claude/rules/rs-ai/` is missing):
 
 **The check:** the rule copies in `~/.claude/rules/rs-ai/`, the links `~/.claude/commands/rs` and `~/.claude/agents/rs`, and the RS.AI hooks in `~/.claude/settings.json`. When I ask whether the setup worked, do only this check. Don't run `setup.ps1` again.
 
-**Vibe (only when I ask):** run `python setup.py --vibe` after the setup. It needs Mistral Vibe installed, and writes `~/.vibe/AGENTS.md` and the guard `~/.vibe/hooks.toml`.
+**Vibe:** run `python setup.py --vibe` after the setup when I ask for Vibe, or when `setup.py` prints that Vibe is installed but not set up. It needs Mistral Vibe installed, and writes `~/.vibe/AGENTS.md` and the guard `~/.vibe/hooks.toml`.
+
+As the last step of setting up, after the check: run `python scripts/unattended.py state`. On `ask`, follow `scripts/autopilot/chat/unattended.md`. Else the answer is stored: tell me the line it printed and, for a change, point only to `README.md` → Unattended work. Offer no other choices: I made mine. When that line names a guide to set something up, ask me whether that is still to do, and follow the guide only when I say yes.
 
 ## Merging this PC's memories and instructions
 

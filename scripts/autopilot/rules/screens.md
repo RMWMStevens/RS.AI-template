@@ -24,7 +24,7 @@ A build from a note without `Screens:` adds it before it changes code.
 - Before you write a screen, open each of its mockup pictures with your file reading tool, not only when you compare at the end.
 
 ## The pictures
-One built picture per mockup picture, saved as WebP like the mockup, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. Then write `screens.json` in that folder:
+One built picture per mockup picture, saved as WebP like the mockup, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. For a web page on Linux: `chromium-headless-shell --window-size={w},{h} --blink-settings=preferredColorScheme=1 --screenshot={file} {url}` (`1` is the light theme, `0` the dark one; plain `chromium --headless` makes no page under 500 wide). Then write `screens.json` in that folder:
 
 ```json
 {"head": "{sha of the commit the pictures were made at}",

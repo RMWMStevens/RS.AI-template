@@ -1,8 +1,9 @@
-"""Keep RS.AI's synced folders, me/ and projects/, the same on every PC, through git.
+"""Keep RS.AI's synced folders, me/ and projects/, the same on every PC, through git, and bring in what was merged.
 
 sync-rules.py starts this at the start of every chat (`report_and_start`) on every PC.
 It prints the last problem, if
 there was one, and starts a run as a detached process, so the chat starts at once.
+With the full setup, fresh-code.py also starts one at a chat's messages and waits for it.
 A SessionEnd hook starts a run the same way at the end of every chat
 (`python me-sync.py start`), so the changes of a PC's last chat go out at once. It
 prints nothing, because Claude Code drops a SessionEnd hook's output.
@@ -11,19 +12,29 @@ To see a run in the foreground:  python me-sync.py run
 The sync never runs while settings/me-sync.off is there: a copy of RS.AI that must not
 commit or push by itself ships with that file, and deleting it turns the sync on.
 
-The synced folders are listed once, in SYNCED. One rule keeps it safe: the sync moves
-only those folders. Every file in what it would push or pull must be under one of them,
-or it waits for me. So it never moves the hooks, rules, commands or settings that run by
-themselves, and a .claude/ folder inside a synced folder waits too (NOT_SYNCED); a
-script in projects/ runs only when I run it. It never makes the first push, never
-force-pushes and never stashes.
+The synced folders are listed once, in SYNCED. One rule keeps what it pushes safe: every
+file in it must be under one of them, or it waits for me. A .claude/ folder inside a
+synced folder is neither pushed nor pulled (NOT_SYNCED): no PR reviews those folders, and
+it can hold settings and hooks that run by themselves. It never makes the first push,
+never force-pushes and never stashes.
+
+What it pulls runs on this computer, so it takes origin/main only as far as
+scripts/main_check.py allows: each change to main since this computer's last commit is a
+PR merged by the owner, or a push by the owner of me/ and projects/ alone. It reads that
+from GitHub. Otherwise nothing is pulled and the report names the commit, who, and the
+command that takes it after a look. That check does not stop whoever holds the owner's
+sign-in, such as a chat that merges its own PR.
 
 A run, in the RS.AI checkout (a worktree of it is skipped):
-1. On another branch than `main` it does nothing, unless a synced folder has changes:
+1. On another branch than `main` it only fetches, unless a synced folder has changes:
    then it waits. On `main` it waits while a merge, rebase, cherry-pick or revert is in
    progress, or while files outside the synced folders are staged.
 2. Fetches origin. Without a `main` on origin, or without a shared history, it waits.
-3. Checks every version of a synced file that would leave this PC (unpushed commits and
+3. On a PC with the full setup, moves own-project items from ~/.rs-ai/inbox.md to
+   projects/claude-improvement/inbox/, one deterministic file per item. It writes or
+   verifies each file before removing the exact item block from a fresh read of the inbox.
+   Other lines, including work-project lines and PC metadata, stay local.
+4. Checks every version of a synced file that would leave this PC (unpushed commits and
    the working tree): it must be UTF-8 text of at most MAX_TEXT_BYTES, or an image under
    projects/ (IMAGES, at most MAX_IMAGE_BYTES, its bytes matching its extension), no folder
    may be a git repo of its own, and it may not add a term from
@@ -34,22 +45,24 @@ A run, in the RS.AI checkout (a worktree of it is skipped):
    Edit, takes for a secret either. A changed file in the working tree that fails a check
    is skipped: it stays on this PC and the rest goes on. One in an unpushed commit stops
    the run.
-4. Commits the changes in the synced folders, without the skipped files, and nothing else.
+5. Commits the changes in the synced folders, without the skipped files, and nothing else.
    A file that disappears during a run, such as another program's temp file, does not fail
    it: a `git add` or `git commit` that fails is tried again, COMMIT_TRIES times in all.
-5. Rebases on origin/main when another PC pushed, if every incoming file is in a synced
-   folder and no other uncommitted change is in the way. A conflict undoes the rebase.
-6. Checks the outgoing commits again, then pushes main.
+6. Rebases on origin/main when it has new commits that pass the check above, if no
+   uncommitted change is in the way and no incoming file is in a .claude/ folder of a
+   synced folder. A conflict undoes the rebase.
+7. Checks the outgoing commits again, then pushes main.
 
 Only one run works at a time (a file lock). A run that finds the lock taken waits up to
 LOCK_WAIT_SECONDS for it, so a chat end during another run still commits what that run
-missed; after that it ends, and the next chat start picks up what is left.
+missed; after that it exits 1 with a line to run it again, and the next chat start picks up what is left.
 
 Git runs without prompts (no terminal prompt, no askpass, and without a console ssh
 cannot ask), so a run never opens a sign-in window. A problem becomes one line with
 its fix in ~/.rs-ai/me-sync.txt, which the next chat start prints for
 Claude to pass on, marked as the last run's report. A network problem or a push race
-is written there only when the next run fails too, unless the run also skips a file. The line also names the skipped files
+is written there only when the next run fails too, unless the run also skips a file or
+could not move the inbox. The line also names the skipped files
 (SHOWN_SKIPS of them, then how many more), each with its fix. A run that works and skips
 nothing removes the line.
 A note (a term already on origin, or a run Windows would not start outside Claude
@@ -58,7 +71,8 @@ Code's job) is printed at one chat start only.
 The state files, the private terms and the inbox live in ~/.rs-ai.
 
 Changes pulled from another PC reach the rules at the next chat start: sync-rules.py
-copies me/ into ~/.claude/rules/rs-me, and Claude Code loads that copy in the chat after.
+copies me/ (a *-windows.md file only on Windows) into ~/.claude/rules/rs-me, and Claude Code
+loads that copy in the chat after.
 projects/ is not copied: a chat reads it there when it is about one of my projects.
 """
 
@@ -81,17 +95,21 @@ SYNCED = ("me/", "projects/")
 SYNCED_TEXT = " and ".join(SYNCED)
 # A .claude/ folder in them can hold Claude Code settings, hooks and commands, which run by
 # themselves: it is not synced, so it waits for a push or pull by hand after a look.
-NOT_SYNCED = ":(glob,exclude)**/.claude/**"
+NOT_SYNCED = ":(glob,exclude,icase)**/.claude/**"
 SCRIPT = Path(__file__).resolve()
 RS = SCRIPT.parent.parent
 OFF_SWITCH = RS / "settings" / "me-sync.off"  # while this file is there the sync never runs
 CLAUDE_HOME = Path.home() / ".claude"
 STATE_HOME = Path.home() / ".rs-ai"  # this PC's RS.AI files that are not in git: the sync state, the private terms, the inbox
+INBOX = STATE_HOME / "inbox.md"
 STATUS = STATE_HOME / "me-sync.txt"
 PENDING = STATE_HOME / "me-sync-pending.txt"
 NOTICE = STATE_HOME / "me-sync-note.txt"
 TOLD = STATE_HOME / "me-sync-told.txt"
 LOCK = STATE_HOME / "me-sync.lock"
+# The times of the last good fetch and of the last rebase onto new commits, which fresh-code.py reads
+FETCHED = STATE_HOME / "me-sync-fetched"
+PULLED = STATE_HOME / "me-sync-pulled"
 PRIVATE_TERMS = STATE_HOME / "private-terms.txt"
 # Screenshots Claude makes while it tests one of my projects. An image gets no term or secret
 # check, so only these types, only under projects/, and only when its first bytes match its type.
@@ -106,7 +124,7 @@ COMMIT_TRIES = 3
 LOCK_WAIT_SECONDS = 60
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 if os.environ.pop("RS_STAGE_ITEM", None):  # the end of an autopilot's stage chat: its check on a push to main
-    os.environ["GIT_CONFIG_KEY_0"] = "rsai.nothing"  # (`chat_settings` of scripts/autopilot/autopilot.py) is not for this sync
+    os.environ["GIT_CONFIG_KEY_0"] = "rsai.nothing"  # (`item_env` of scripts/autopilot/autopilot_body.py) is not for this sync
 GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_ASKPASS="",
                SSH_ASKPASS="", GIT_OPTIONAL_LOCKS="0")
 NOTICES = []
@@ -126,11 +144,12 @@ TABLE_ROW = re.compile(r"^\s*\|\s*[*_`]*(?P<key>[^|*_`]+?)[*_`]*\s*\|\s*(?P<valu
 class Stop(Exception):
     """Ends a run with one line for the next chat start. `passing` marks a problem that
     may go away by itself (network, push race): it is written only when it happens twice,
-    or at once when the run also skips a file."""
+    or at once when the run also skips a file or could not move the inbox."""
 
     def __init__(self, kind: str, problem: str, fix: str, passing: bool = False):
         super().__init__(f"RS.AI {SYNCED_TEXT} sync {kind} ({datetime.now():%Y-%m-%d %H:%M}): "
                          f"{problem}. Fix: {fix}. Tell the user.")
+        self.problem, self.fix = problem, fix  # without the sync's own words, for addons/vm/update_pc.py
         self.passing = passing
 
 
@@ -142,14 +161,44 @@ class Refused(Exception):
         self.problem, self.fix = problem, fix
 
 
+def script(name: str):
+    """scripts/{name}.py, loaded from its file."""
+    spec = importlib.util.spec_from_file_location(name, SCRIPT.parent.parent / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @functools.cache
 def run_tree():
     """`run_tree` of scripts/run_tree.py, loaded once: a fetch or push that hangs in git's remote helper must end at the
     timeout, or the run keeps the lock and never reports it."""
-    spec = importlib.util.spec_from_file_location("run_tree", SCRIPT.parent.parent / "scripts" / "run_tree.py")
+    return script("run_tree").run_tree
+
+
+@functools.cache
+def main_check():
+    """scripts/main_check.py, loaded once: it says how far origin/main may be taken."""
+    return script("main_check")
+
+
+def checked_main() -> str:
+    """The commit of origin/main that this checkout may take, or Stop."""
+    check = main_check()
+    try:
+        return check.newest_checked(RS, run=run_tree())
+    except check.Refused as refused:
+        raise Stop("waits", f"nothing new is taken from origin/main: {refused.problem}", refused.fix,
+                   passing=refused.passing)
+
+
+@functools.cache
+def sync_rules():
+    """`project_links` and the work-folder rule of hooks/sync-rules.py, loaded once."""
+    spec = importlib.util.spec_from_file_location("me_sync_rules", RS / "hooks" / "sync-rules.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.run_tree
+    return module
 
 
 def git(*args: str, check: bool = True, input: bytes = None) -> subprocess.CompletedProcess:
@@ -189,13 +238,13 @@ def by_hand() -> str:
 
 
 def in_synced(path: str) -> bool:
-    return path.startswith(SYNCED) and "/.claude/" not in path
+    return path.startswith(SYNCED) and "/.claude/" not in path.lower()  # `.Claude/` is the same folder on Windows
 
 
 def waits_outside_synced(where: str, outside: list, fix: str, more: str = "") -> Stop:
     files = "1 file" if len(outside) == 1 else f"{len(outside)} files"
     return Stop("waits", f"{where} touch files outside {SYNCED_TEXT} ({files}, for example {outside[0]}), "
-                         f"and the sync moves only {SYNCED_TEXT}{more}", fix)
+                         f"and the sync pushes only {SYNCED_TEXT}{more}", fix)
 
 
 def term_patterns() -> list:
@@ -416,27 +465,32 @@ def stop_for_operation(git_dir: Path) -> None:
 def rebase_on_origin(git_dir: Path, skipped: dict) -> None:
     if out("rev-list", "--count", "HEAD..origin/main") == "0":
         return
-    outside = [path for path in paths("diff", "--name-only", "--no-renames", "-z", "HEAD...origin/main")
-               if not in_synced(path)]
-    if outside:
+    hidden = [path for path in paths("diff", "--name-only", "--no-renames", "-z", "HEAD...origin/main")
+              if path.startswith(SYNCED) and not in_synced(path)]
+    if hidden:
         unpushed = out("rev-list", "--count", "origin/main..HEAD") != "0"
         kept = f"; this PC's commit of {SYNCED_TEXT} stays unpushed until then" if unpushed else ""
-        raise waits_outside_synced("new commits on origin/main", outside,
-                                   f"look at them, then pull with `git -C \"{RS.as_posix()}\" pull --rebase`; "
-                                   "the next chat start or end pushes this PC's changes", kept)
+        raise Stop("waits", f"new commits on origin/main change a .claude/ folder inside {SYNCED_TEXT} (for example "
+                            f"{hidden[0]}), which can run by itself{kept}",
+                   f"look at it, then pull with `git -C \"{RS.as_posix()}\" pull --rebase`; the next chat start or "
+                   "end pushes this PC's changes")
+    # The rebase replaces files this run still has to load: run_tree.py (loaded by the first git call) and these
+    secrets_hook()
+    target = checked_main()
     dirty = paths("diff", "HEAD", "--name-only", "--no-renames", "-z")
     if dirty:
         fix = "commit or discard those changes"
         if any(path in skipped for path in dirty):
             fix = "fix each skipped file as said below or discard its change, and commit or discard any other change"
-        raise Stop("waits", f"another PC pushed changes, and uncommitted changes in "
+        raise Stop("waits", f"origin/main has new commits, and uncommitted changes in "
                             f"{', '.join(dirty[:5])} block the pull", fix)
     try:
-        rebase = git("rebase", "--no-autostash", "origin/main", check=False)
+        rebase = git("rebase", "--no-autostash", target, check=False)
     except Stop:
         undo_rebase(git_dir)
         raise
     if rebase.returncode == 0:
+        mark(PULLED)
         return
     conflicts = paths("diff", "--name-only", "-z", "--diff-filter=U")
     undo_rebase(git_dir)
@@ -461,6 +515,7 @@ def fetch_origin() -> None:
     fetch = git("fetch", "-q", "origin", check=False)
     if fetch.returncode != 0:
         raise git_failed(("fetch", "origin"), fetch, passing=True)
+    mark(FETCHED)
     if git("rev-parse", "--verify", "-q", "origin/main", check=False).returncode != 0:
         raise Stop("waits", "origin has no main yet, and the sync never makes the first push",
                    f"push it by hand after a look: `git -C \"{RS.as_posix()}\" push -u origin main`")
@@ -507,9 +562,9 @@ def commit_synced(skipped: dict, patterns: list) -> None:
             failed = stop
 
 
-def sync(skipped: dict) -> bool:
-    """One run. Fills `skipped` as check_working_tree returns it. Returns False when it did not
-    look at this checkout (a worktree)."""
+def sync(skipped: dict, unmoved: list) -> bool:
+    """One run. Fills `skipped` as check_working_tree returns it, and `unmoved` with the error of a
+    failed inbox move. Returns False when it did not look at this checkout (a worktree)."""
     found = git("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", check=False)
     if found.returncode != 0:
         raise Stop("failed", f"{RS.as_posix()} is not a git clone",
@@ -519,6 +574,8 @@ def sync(skipped: dict) -> bool:
         return False
     branch = current_branch(git_dir)
     if branch != "main":
+        if git("fetch", "-q", "origin", check=False).returncode == 0:  # fresh-code.py says how far behind it is
+            mark(FETCHED)
         if changed_in(*SYNCED):
             stop_for_operation(git_dir)
             where = f"on branch {branch}" if branch else "not on a branch"
@@ -533,6 +590,10 @@ def sync(skipped: dict) -> bool:
     patterns = term_patterns()
     try:
         fetch_origin()
+        try:
+            move_inbox()
+        except Exception as error:  # the inbox is outside the synced folders, so the rest still syncs
+            unmoved.append(error)
     finally:  # also without a network, so that run's report names the skipped files too
         skipped.update(check_working_tree(patterns))
     check_commits(patterns)
@@ -590,11 +651,12 @@ def while_busy(action, tries: int = 10, pause: float = 0.1):
             time.sleep(pause)
 
 
-def write_whole(path: Path, text: str) -> None:
+def write_whole(path: Path, text: str, newline: str = None) -> None:
     """Write `path` through a temp file, so a reader sees the old or the new text, never an empty file."""
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        temp.write_text(text, encoding="utf-8")
+        with open(temp, "w", encoding="utf-8", newline=newline) as file:
+            file.write(text)
         while_busy(lambda: os.replace(temp, path))
     finally:
         temp.unlink(missing_ok=True)
@@ -602,6 +664,117 @@ def write_whole(path: Path, text: str) -> None:
 
 def remove(path: Path) -> None:
     while_busy(lambda: path.unlink(missing_ok=True))
+
+
+def read_inbox() -> str:
+    """Read the local inbox without changing its line endings."""
+    try:
+        with INBOX.open("r", encoding="utf-8", newline="") as file:
+            return file.read()
+    except UnicodeDecodeError:
+        raise Stop("blocked", f"{INBOX.as_posix()} is not UTF-8 text, so no inbox item was moved",
+                   "save that file as UTF-8")
+
+
+def inbox_blocks(text: str) -> list:
+    """Split the inbox into item blocks (a `- ` line and its indented lines) and single other lines."""
+    # not splitlines(): that also splits on U+2028 and the like, which pasted text can hold
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text)
+    blocks, index = [], 0
+    while index < len(lines):
+        end = index + 1
+        if lines[index].startswith("- "):
+            while end < len(lines) and lines[end].startswith((" ", "\t")):
+                end += 1
+        blocks.append("".join(lines[index:end]))
+        index = end
+    return blocks
+
+
+def project_names() -> set:
+    """Direct project folder names and `Lokale map:` names, case-folded for matching."""
+    rules = sync_rules()
+    names = {name.casefold() for name in rules.project_links(RS / "projects")}
+    for folder in (RS / "projects").iterdir():
+        if folder.is_dir() and folder.name.lower() != "work" and not rules.WORK_FOLDER.match(folder.name):
+            names.add(folder.name.casefold())
+    return {name for name in names if name}  # an empty one, from a blank `Lokale map:` name, matches a blank project
+
+
+def item_destination(block: str, pc: str, names: set) -> tuple:
+    """The destination and canonical text of an own-project item, or (None, "") for a local-only line."""
+    match = re.match(r"- (\d{4}-\d{2}-\d{2}) · ([^·\r\n]+?) ·", block)
+    if not match:
+        return None, ""
+    try:
+        day = datetime.strptime(match.group(1), "%Y-%m-%d")
+    except ValueError:
+        return None, ""
+    project = match.group(2).strip().casefold()
+    own = any(project == name or (project.startswith(name) and project[len(name):len(name) + 1].isspace())
+              for name in names)
+    if not own:
+        return None, ""
+    canonical = block.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+    import hashlib  # only for an own-project item
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    path = RS / "projects" / "claude-improvement" / "inbox" / f"{day:%Y%m%d}-{pc}-{digest}.md"
+    return path, canonical
+
+
+def inbox_pc(text: str) -> str:
+    """The `PC:` name, else the computer's name, made safe for a portable file name."""
+    found = re.search(r"(?<![^\r\n])PC:[ \t]*(\S+)", text)  # at a line start, also after a lone CR
+    if found:
+        name = found.group(1)
+    else:
+        import socket  # only when the inbox has no PC name
+        name = socket.gethostname()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-")[:40].strip(".-")
+    return safe or "pc"
+
+
+def write_item(path: Path, text: str) -> None:
+    """Write an inbox item unless the file has it. Different bytes are a collision, never an overwrite."""
+    if path.exists():
+        if not path.is_file() or path.read_bytes() != text.encode("utf-8"):
+            raise Stop("blocked", f"{path.relative_to(RS).as_posix()} already has different text, so its inbox "
+                       "line stays", "keep one version after a look, then run the sync again")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_whole(path, text, newline="")
+
+
+def move_inbox() -> None:
+    """Write own-project items to one file each, then remove their blocks from a fresh inbox read."""
+    if not (CLAUDE_HOME / "rules" / "rs-ai").is_dir() or not INBOX.is_file():
+        return
+    text = read_inbox()
+    blocks = inbox_blocks(text)
+    if not any(block.startswith("- ") for block in blocks):
+        return
+    pc, names = inbox_pc(text), project_names()
+    moves = {}
+    for block in blocks:
+        if block.startswith("- "):
+            path, canonical = item_destination(block, pc, names)
+            if path is not None:
+                moves[block] = (path, canonical)
+    if not moves:
+        return
+    written = set()
+    try:
+        for block, (path, canonical) in moves.items():
+            write_item(path, canonical)
+            written.add(block)
+    finally:  # also when a later item fails: the run goes on, so a written file is pushed
+        if written:
+            kept = [block for block in inbox_blocks(read_inbox()) if block not in written]
+            write_whole(INBOX, "".join(kept), newline="")
+
+
+def mark(path: Path) -> None:
+    write_whole(path, f"{time.time()}\n")
 
 
 def last_status() -> str:
@@ -612,10 +785,11 @@ def last_status() -> str:
         return ""
 
 
-def remember(stop: Stop, skipped: dict) -> None:
+def remember(stop: Stop, skipped: dict, unmoved: list) -> None:
     line = f"{stop} It also {skip_report(skipped)}" if skipped else str(stop)
-    # A skipped file is reported at once, so the stop goes with it.
-    if stop.passing and not skipped and not PENDING.is_file():
+    line += "".join(f" Moving the inbox also failed: {error}" for error in unmoved)
+    # A skipped file or a failed inbox move is reported at once, so the stop goes with it.
+    if stop.passing and not skipped and not unmoved and not PENDING.is_file():
         write_whole(PENDING, line + "\n")
     else:
         write_whole(STATUS, line + "\n")
@@ -656,7 +830,7 @@ def wait_for_lock():
     while (handle := take_lock()) is None:
         if time.monotonic() >= deadline:
             return None
-        time.sleep(1)
+        time.sleep(0.1)  # fresh-code.py waits for the run, and the holder is often about to end
     return handle
 
 
@@ -666,10 +840,15 @@ def run() -> int:
         return 0
     handle = wait_for_lock()
     if handle is None:
-        return 0
-    skipped = {}
+        print(f"RS.AI {SYNCED_TEXT} sync failed: another run held the lock for over {LOCK_WAIT_SECONDS} s, "
+              f"so nothing was synced. Fix: run `python \"{SCRIPT.as_posix()}\" run` again.", file=sys.stderr)
+        return 1
+    skipped, unmoved = {}, []
     try:
-        if sync(skipped):
+        synced = sync(skipped, unmoved)
+        if unmoved:
+            raise unmoved.pop()
+        if synced:
             remove(PENDING)
             if skipped:
                 report_skipped(skipped)
@@ -677,9 +856,9 @@ def run() -> int:
                 remove(STATUS)
         return 0
     except Stop as stop:
-        remember(stop, skipped)
+        remember(stop, skipped, unmoved)
     except Exception as error:
-        remember(Stop("failed", f"{type(error).__name__}: {error}", by_hand()), skipped)
+        remember(Stop("failed", f"{type(error).__name__}: {error}", by_hand()), skipped, unmoved)
     finally:
         try:
             note_terms_on_origin()
@@ -707,25 +886,24 @@ def report_and_start() -> None:
     start_run()
 
 
-def start_run() -> None:
-    """Start a run that outlives this hook."""
+def start_run():
+    """Start a run that outlives this hook, and return its process (None when the sync is off)."""
     if OFF_SWITCH.is_file():
-        return
+        return None
     command = [sys.executable, "-I", str(SCRIPT), "run"]
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                  cwd=CLAUDE_HOME)
     if os.name != "nt":
-        subprocess.Popen(command, start_new_session=True, **quiet)
-        return
+        return subprocess.Popen(command, start_new_session=True, **quiet)
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     try:
-        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **quiet)
+        return subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **quiet)
     except OSError as error:
-        subprocess.Popen(command, creationflags=flags, **quiet)
+        process = subprocess.Popen(command, creationflags=flags, **quiet)
         # Without the lock the note waits: the next start that gets it writes the note.
         handle = take_lock()
         if handle is None:
-            return
+            return process
         try:
             note_once("breakaway",
                       f"RS.AI {SYNCED_TEXT} sync note: Windows did not let the sync start outside the job "
@@ -734,6 +912,7 @@ def start_run() -> None:
                       f"out, and look at `start_run` in {SCRIPT.as_posix()}. Tell the user.")
         finally:
             release(handle)
+        return process
 
 
 if __name__ == "__main__":

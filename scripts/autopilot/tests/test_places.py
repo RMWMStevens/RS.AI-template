@@ -1,5 +1,7 @@
 """Tests of which builds and changes take one of the places (docs/autopilot.md → Builds at once), which wait for a place or
 for a merge, and of loading a module once. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import os

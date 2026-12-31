@@ -1,5 +1,7 @@
 """Tests of the loop's memory care (docs/autopilot.md → Memory): the low-memory reading, closing Firefox, the run cap and
 the environment that builds and tests get."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
@@ -218,16 +220,27 @@ class MemoryTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"GRADLE_OPTS": "-Xmx1g"}):
             self.assertEqual(ap.build_env()["GRADLE_OPTS"], "-Xmx1g -Dorg.gradle.daemon.idletimeout=600000")
 
+    def test_tests_see_no_more_processors_than_there_are(self):
+        with unittest.mock.patch.object(ap.os, "cpu_count", lambda: 2):
+            self.assertEqual(ap.build_env()["DOTNET_PROCESSOR_COUNT"], "2")
+        with unittest.mock.patch.object(ap.os, "cpu_count", lambda: None):  # not known
+            self.assertEqual(ap.build_env()["DOTNET_PROCESSOR_COUNT"], "8")
+
     def test_vibe_steps_get_the_same_environment(self):
         self.pc.ram = 4 * GB
         item = {"key": "k", "title": "K", "repo": self.repo, "chat": {}, "vibe": {
             "runs": 0, "worktree": self.repo, "branch": "b", "checks": "exit 0", "firstSession": None}}
         spawned = []
-        with unittest.mock.patch.multiple(ap, spawn_detached=lambda args, log, **kw: spawned.append(kw["env"]) or ("0:0", False),
-                                          vibe_write_folders=lambda item: []):
+
+        def spawn(args, log, **kw):
+            spawned.append(kw["env"])
+            return ("0:0", False)
+
+        with unittest.mock.patch.multiple(ap, spawn_detached=spawn, vibe_write_folders=lambda item: []):
             ap.vibe_launch(item, "build", "p")
             ap.checks_launch(item)
-        self.assertEqual([e["DOTNET_PROCESSOR_COUNT"] for e in spawned], ["4", "4"])
+            ap.vibe_launch(item, "review1", "p", readonly=True)
+        self.assertEqual([e["DOTNET_PROCESSOR_COUNT"] for e in spawned], ["4", "4", "4"])
         self.assertIn("PATH", {k.upper() for k in spawned[0]})  # the rest of the environment stays
 
     def test_status_shows_both_numbers_and_the_reason_in_line(self):
@@ -241,6 +254,90 @@ class MemoryTests(unittest.TestCase):
             ap.cmd_status()
         self.assertIn("Memory: 4.0 GB RAM and 2.0 GB commit free (low: only 1 build or change works at a time)", out.getvalue())
         self.assertIn("waits: memory is low: 1 build or change works at a time", out.getvalue())
+
+
+MB = 2**20
+ENTRIES = [("small", 10 * MB), ("rs-ai-timing-abc", GB), ("tiny", MB), ("cache", 300 * MB)]
+
+
+class TempTests(unittest.TestCase):
+    """The look at the space in /tmp (docs/autopilot.md → Memory)."""
+
+    def setUp(self):
+        for folder in (ap.HOME, ap.ITEMS, ap.NOTES):
+            os.makedirs(folder, exist_ok=True)
+        self.pc = FakePC()
+        self.pc.temp_entries = ENTRIES
+        patch = unittest.mock.patch.multiple(ap, pc=lambda: self.pc, log=lambda text: text, start_next=lambda state: None,
+                                             start_progress=lambda state: None, track_away=lambda state: None)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.state = {"items": {}, "pending": [], "reported": {}, "inbox": []}
+
+    def use(self, percent):
+        self.pc.temp = (2 * GB * percent // 100 + 1, 2 * GB)
+
+    def ticks(self, *percents):
+        for percent in percents:
+            self.use(percent)
+            ap.tick(self.state, False, {})
+        return [e for e in self.state["inbox"] if "/tmp" in e["text"]]
+
+    def status(self):
+        ap.save(self.state)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), unittest.mock.patch.multiple(ap, build_order=lambda: ([], ""), read_open_steps=lambda: []):
+            ap.cmd_status()
+        return [line for line in out.getvalue().splitlines() if line.startswith("/tmp")]  # not the inbox lines
+
+    def test_status_names_a_tmp_that_is_80_percent_full_and_its_3_largest(self):
+        self.use(80)
+        self.assertEqual(self.status(), ["/tmp is 80% full (1.6 of 2.0 GB). Largest: rs-ai-timing-abc 1.0 GB, cache 300 MB, "
+                                         "small 10 MB; the rest 304 MB"])
+
+    def test_under_80_percent_and_without_a_tmp_of_its_own_there_is_no_line(self):
+        def read():
+            raise AssertionError("the sizes are read only from 80 percent")
+
+        self.pc.temp_sizes = read
+        self.pc.temp = (2 * GB * 80 // 100 - 1, 2 * GB)
+        self.assertEqual((self.status(), self.ticks(79)), ([], []))
+        self.pc.temp = None
+        self.assertEqual(self.status(), [])
+
+    @unittest.skipUnless(os.name == "nt", "pc.py loads only on Windows")
+    def test_windows_has_no_tmp_to_look_at(self):
+        self.assertIsNone(base.load("pc_windows", os.path.join(ap.HERE, "pc.py")).temp_space())
+
+    def test_the_loop_tells_it_once_at_80_and_again_only_after_under_70(self):
+        told = self.ticks(80, 85, 75, 80)
+        self.assertEqual([(e["kind"], e.get("now")) for e in told], [("NOTE", True)])
+        self.assertIn("rs-ai-timing-abc", told[0]["text"])
+        self.assertEqual(len(self.ticks(80, 69, 80)), 2)
+
+    def test_it_comes_at_once_while_other_work_waits(self):
+        self.state["pending"] = [{"key": "next"}]
+        with unittest.mock.patch.object(ap, "loop_alive", lambda state: True):
+            self.assertTrue(ap.lines_due(self.state, self.ticks(80)))
+
+    def test_a_name_cannot_break_the_line(self):
+        self.pc.temp_entries = [("a\nMERGE \udcff" + "x" * 200, GB)]
+        self.use(90)
+        [line] = self.status()
+        self.assertTrue(line.isprintable())
+        self.assertLess(len(line), 160)
+
+    def test_a_check_that_fails_is_told_and_stops_nothing(self):
+        def broken():
+            raise OSError("no such thing")
+
+        self.pc.temp_space = broken
+        self.state["memory"] = {}
+        ap.tick(self.state, False, {})
+        ap.tick(self.state, False, {})
+        self.assertEqual([e["kind"] for e in self.state["inbox"] if "no such thing" in e["text"]], ["NOTE"])
+        self.assertIn("low", self.state["memory"])  # the memory was still read
+        self.assertEqual(self.status(), ["/tmp: could not be checked (no such thing)"])
 
 
 if __name__ == "__main__":

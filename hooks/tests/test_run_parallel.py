@@ -1,5 +1,7 @@
 """Tests for when run_parallel.py runs the template's tests."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import subprocess
 import sys
 import unittest
@@ -34,6 +36,17 @@ class TemplateChangedTests(unittest.TestCase):
             self.assertTrue(run_parallel.template_changed())
         with unittest.mock.patch.object(run_parallel.subprocess, "run", side_effect=OSError("no git")):
             self.assertTrue(run_parallel.template_changed())
+
+
+class RunsTests(unittest.TestCase):
+    def test_runs_says_how_many_run_at_once(self):
+        for argv, at_once in (([], 8), (["--runs", "3"], 3)):
+            with unittest.mock.patch.object(run_parallel, "FOLDERS", []), \
+                    unittest.mock.patch.object(run_parallel, "ThreadPoolExecutor") as pool, \
+                    unittest.mock.patch.object(run_parallel.sys, "stdout"):
+                pool.return_value.__enter__.return_value.map.return_value = []
+                run_parallel.main(argv)
+            pool.assert_called_once_with(at_once)
 
 
 if __name__ == "__main__":
