@@ -1,4 +1,6 @@
-"""Runs hooks/bell.sh the way the settings start it (`. bell.sh`) and checks its output."""
+"""Runs the bell.sh command of settings/settings.template.json the way Claude Code starts it and checks its output."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import subprocess
@@ -6,22 +8,18 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from git_fixture import load  # noqa: E402
+from git_fixture import hook_commands, hook_shell  # noqa: E402
 
-HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bell.sh").replace("\\", "/")
-RS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-# Git's own bash by its full path: a bare `bash` can be WSL's bash.exe, which Windows finds in System32 before PATH.
-BASH = load("phone_lock_for_bell_test", os.path.join(RS, "scripts", "phone_lock.py")).git_bash()
+SHELL = hook_shell()
+[COMMAND] = hook_commands("Stop", "bell.sh")
 
 
 def run_hook(stdin_text):
-    return subprocess.run([BASH, "-c", f'. "{HOOK}"'], input=stdin_text, capture_output=True,
+    return subprocess.run([*SHELL, COMMAND], input=stdin_text, capture_output=True,
                           text=True, encoding="utf-8", timeout=30)
 
 
-@unittest.skipUnless(BASH, "needs Git's bash")
+@unittest.skipUnless(SHELL, "needs Git's bash on Windows")
 class BellTests(unittest.TestCase):
     def test_prints_the_bell_as_terminal_sequence_and_exits_0(self):
         result = run_hook(json.dumps({"hook_event_name": "Stop"}))

@@ -1,5 +1,7 @@
 """Tests of scripts/chat_cleanup.py, which removes old background chats for the autopilot, and of the loop's call of it. A
 stand-in takes the place of `claude rm`; the chats, repos and commits are synthetic, in a temp folder (git needs files)."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
@@ -140,6 +142,52 @@ class CleanupTests(unittest.TestCase):
         self.age(chat)
         self.assertEqual(self.clean()["kept"], {})
         self.assertEqual(self.removed, [(".claude", "aaaaaaa1")])
+
+    def own_commit(self, bare):
+        """A commit on a new branch of the bare repo `bare`, which no other repo has."""
+        tree = subprocess.run(["git", "-C", str(bare), "mktree"], input=b"", check=True, capture_output=True).stdout.decode().strip()
+        made = subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-C", str(bare), "commit-tree",
+                               "-m", "only here", tree], check=True, capture_output=True).stdout.decode().strip()
+        self.git(bare, "update-ref", "refs/heads/own", made)
+
+    def bare_clone(self, source, chat, *args):
+        """A chat named `chat` with a bare clone of `source`."""
+        bare = self.chat(chat) / "tmp" / "copy.git"
+        self.git(self.tmp, "clone", "-q", *(args or ["--bare"]), str(source), str(bare))
+        return bare
+
+    def test_a_chat_with_a_bare_repo_whose_commits_may_be_nowhere_else_stays(self):
+        source = self.repo(self.tmp / "source")
+        self.own_commit(self.bare_clone(source, "aaaaaaa1"))
+        broken = self.bare_clone(source, "aaaaaaa2")
+        self.own_commit(broken)
+        (broken / "config").write_text("[core\n", encoding="utf-8")
+        self.bare_clone(source, "aaaaaaa3")  # untouched: it has no remote-tracking ref that says the commits are saved
+        self.bare_clone(source, "aaaaaaa4", "--mirror")
+        self.age(self.first / "jobs")
+        kept = self.clean()["kept"]
+        self.assertEqual(sorted(kept), ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4"])
+        self.assertIn("on no remote", kept["aaaaaaa1"])
+        self.assertIn("git config failed", kept["aaaaaaa2"])
+        self.assertEqual(self.removed, [])
+
+    def test_a_bare_repo_that_is_test_data_or_has_no_commit_of_its_own_holds_nothing(self):
+        source = self.repo(self.tmp / "source")
+        empty = self.chat("aaaaaaa1") / "tmp" / "empty.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(empty))
+        loose = self.bare_clone(source, "aaaaaaa2")
+        self.git(loose, "remote", "remove", "origin")
+        inside = self.chat("aaaaaaa3")
+        origin = self.repo(inside / "tmp" / "origin")
+        self.git(self.tmp, "clone", "-q", "--bare", str(origin), str(inside / "tmp" / "copy.git"))
+        self.own_commit(inside / "tmp" / "copy.git")
+        fetched = self.chat("aaaaaaa4") / "tmp" / "fetched.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(fetched))
+        self.git(fetched, "remote", "add", "origin", str(source))
+        self.git(fetched, "fetch", "-q", "origin")
+        self.age(self.first / "jobs")
+        self.assertEqual(self.clean()["kept"], {})
+        self.assertEqual(len(self.removed), 4)
 
     def test_a_refusal_is_told_with_its_reason(self):
         self.chat("aaaaaaa1")

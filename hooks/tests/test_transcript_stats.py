@@ -1,4 +1,6 @@
-"""Tests for projects/claude-improvement/transcript-stats.py, on a throwaway home."""
+"""Tests for scripts/transcript-stats.py, on a throwaway home."""
+
+import own_home  # noqa: F401  (first: the empty home of this run)
 
 import json
 import os
@@ -9,7 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[2] / "projects" / "claude-improvement" / "transcript-stats.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "transcript-stats.py"
 
 
 def write(path: Path, records: list) -> None:

@@ -1,5 +1,7 @@
 """Tests of scripts/vibe_update.py, which keeps Vibe up to date for the autopilot, and of the loop's call of it. A stand-in
 takes the place of uv and of the programs it installs: nothing is downloaded or started. Every version is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
@@ -139,7 +141,7 @@ class UpdateTests(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"VIBE_UV_BIN": ""}), unittest.mock.patch.object(up.shutil, "which", lambda n: None):
             state = up.update(self.folder)
         self.assertEqual((state["version"], state["problem"]["key"]), ("3.3.0", "uv"))
-        self.assertIn("winget install --id astral-sh.uv", state["problem"]["text"])
+        self.assertIn("winget install --id astral-sh.uv" if os.name == "nt" else "astral.sh/uv/install.sh", state["problem"]["text"])
 
     def test_an_install_that_fails_is_tried_again_from_nothing(self):
         self.install_fails = True
@@ -423,7 +425,6 @@ class LoopTests(unittest.TestCase):
 
 
 class ProcessListTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "nt", "the autopilot needs Windows")
     def test_the_programs_that_run_include_python(self):
         names = {os.path.basename(path).lower() for path in up.process_images()}
         self.assertTrue(any(name.startswith("python") for name in names), sorted(names)[:20])

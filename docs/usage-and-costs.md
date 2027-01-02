@@ -14,8 +14,8 @@ The scripts weigh tokens at API list prices: a weight to compare kinds of work a
 
 `/rs:improve` runs them all and turns the numbers into a pick list, so most people need only that. On their own:
 
-- `python projects/claude-improvement/claude-usage.py collect --device laptop --days 7 --out-dir projects/claude-improvement/work --history-dir projects/claude-improvement` counts this PC's use per day. `python projects/claude-improvement/claude-usage.py history --history-dir projects/claude-improvement` shows each PC's share per day, and `compare` puts the files of several PCs side by side.
-- `python projects/claude-improvement/transcript-stats.py --days 7` gives chat sizes, subagents, the biggest reads, waits, and tools no chat calls.
+- `python scripts/claude-usage.py collect --device laptop --days 7 --out-dir projects/claude-improvement/work --history-dir projects/claude-improvement` counts this PC's use per day. `python scripts/claude-usage.py history --history-dir projects/claude-improvement` shows each PC's share per day, and `compare` puts the files of several PCs side by side.
+- `python scripts/transcript-stats.py --days 7` gives chat sizes, subagents, the biggest reads, waits, and tools no chat calls.
 - `python scripts/vibe-usage.py report --since yyyy-mm-dd` counts what Mistral Vibe used.
 - `python scripts/autopilot/autopilot.py costs report` shows what each autopilot stage cost, when the autopilot runs.
 - The status line shows the plan's 5-hour and weekly use and the size of this chat.

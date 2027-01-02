@@ -5,8 +5,10 @@
   ],
   "cases": [
     {"id": "shape: $X", "expect": 2, "path": "case.ts", "content": ["$X(account.email);"], "each": ["appLogger?.debug", "console?.warn", "_log.trace", "Log.Information", "logFailure"]},
+    {"id": "C# console method: $X", "expect": 2, "path": "case.cs", "content": ["$X(user.Email);"], "each": ["Console.WriteLine", "Console.Write"]},
+    {"id": "JS console method: $X", "expect": 2, "path": "case.ts", "content": ["$X(user.email);"], "each": ["console.group", "console.groupCollapsed", "console.time", "console . add"]},
     {"id": "receiver and method on two lines", "expect": 2, "expect_lines": [2], "path": "case.ts", "content": ["this.appLogger", "  .info(account.email);"]},
-    {"id": "ids and text pass: $X", "expect": 0, "path": "case.ts", "content": ["$X);"], "each": ["appLogger?.debug('Email queued', jobId", "console.log('Password reset sent', jobId", "catalog.add(account.email", "audit_log.add(account.email", "console . add(account.email"]},
+    {"id": "ids and text pass: $X", "expect": 0, "path": "case.ts", "content": ["$X);"], "each": ["appLogger?.debug('Email queued', jobId", "console.log('Password reset sent', jobId", "catalog.add(account.email", "audit_log.add(account.email"]},
 
     {"id": "login is not logging: $X", "expect": 0, "path": "case.ts", "content": ["await $X(email, password);"], "each": ["api.loginShopper", "session.logout", "_log.LoginAsync", "LOGIN_USER"]},
     {"id": "not a login: $X", "expect": 2, "path": "case.ts", "content": ["$X(email);"], "each": ["logInterval", "LogInformation", "logINFO"]},
@@ -162,13 +164,27 @@
     {"id": "tool_input text passes", "expect": 0, "kind": "raw", "data": {"tool_name": "Write", "tool_input": "x"}},
     {"id": "file_path number passes", "expect": 0, "kind": "raw", "data": {"tool_name": "Write", "tool_input": {"file_path": 5, "content": "log(email)"}}},
     {"id": "content number passes", "expect": 0, "kind": "raw", "data": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": 5}}},
-    {"id": "path with a NUL still checks the new text", "expect": 2, "kind": "raw", "data": {"tool_name": "Edit", "tool_input": {"file_path": "a\u0000.ts", "old_string": "a", "new_string": "console.log(body)"}}}
+    {"id": "path with a NUL still checks the new text", "expect": 2, "kind": "raw", "data": {"tool_name": "Edit", "tool_input": {"file_path": "a\u0000.ts", "old_string": "a", "new_string": "console.log(body)"}}},
+
+    {"id": "lookalike log words pass: $X", "expect": 0, "path": "case.ts", "content": ["$X(customerEmail);"], "each": ["logoUrl", "logicalAnd", "logistics", "logon", "logoff", "logbook"]},
+    {"id": "log-prefixed receivers pass: $X", "expect": 0, "path": "case.ts", "content": ["$X(user.email);"], "each": ["logs.push", "logStore.find", "logRepository.save"]},
+    {"id": "C# log-prefixed type passes", "expect": 0, "path": "case.cs", "content": ["LogEntry.Create(user.Email);"]},
+    {"id": "genuine log names block: $X", "expect": 2, "path": "case.ts", "content": ["$X(email);"], "each": ["logInterval", "logIt", "logOn", "logOnError", "LOG_ERROR"]},
+    {"id": "Serilog instance payload: $X", "expect": 2, "path": "case.cs", "content": ["$X"], "each": ["_log.Information(\"x\", body);", "_logger?.Error(\"x\", payload);"]},
+    {"id": "C# context chain field on final link", "expect": 2, "expect_lines": [4], "path": "case.cs", "content": ["Log", "  .ForContext(\"x\", y)", "  .Information(\"Got {X}\",", "    user.Email);"]},
+    {"id": "JS child chain body on final link", "expect": 2, "expect_lines": [3], "path": "case.ts", "content": ["logger", "  .child({ id })", "  .info(req.body);"]},
+    {"id": "chain edit of final link", "expect": 2, "expect_lines": [3], "tool": "Edit", "path": "case.ts", "disk": ["logger", "  .child({ id })", "  .info(order.id);"], "old": "order.id", "new": "body"},
+    {"id": "non-log and safe chains pass: $X", "expect": 0, "path": "case.ts", "content": ["$X"], "each": ["catalog.get(1).info(email);", "log.filter((x) => x.ok).map((x) => x.email);", "logger.child({ id }).info(body.id);"]},
+    {"id": "chain marker above root", "expect": 0, "path": "case.ts", "content": ["// pii-log-ok: public data", "logger", "  .child({ id })", "  .info(body);"]},
+    {"id": "chain marker above final link", "expect": 0, "path": "case.ts", "content": ["logger", "  .child({ id })", "  // pii-log-ok: public data", "  .info(body);"]},
+    {"id": "chain marker on middle link does not cover final", "expect": 2, "expect_lines": [4], "path": "case.ts", "content": ["logger", "  // pii-log-ok: public data", "  .child({ id })", "  .info(body);"]}
   ],
   "smoke": [
     {"id": "smoke: name block", "exit": 2, "stdout_empty": true, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": "console.log(user.email);\n"}}, "stderr_contains": ["a.ts", "  Line 1: console.log(user.email);", "A word in front does not help", "A yes/no name (`hasEmail`)", "guardrails/privacy.md"], "stderr_lacks": ["pii-log-ok"]},
     {"id": "smoke: bare word block", "exit": 2, "stdout_empty": true, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": "console.log(address);\n"}}, "stderr_contains": ["serverAddress", "pii-log-ok", "A marker that is already there does not count"]},
     {"id": "smoke: payload block", "exit": 2, "stdout_empty": true, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.cs", "content": "sb.Append(body);\nLogDebug(sb.ToString());\n"}}, "stderr_contains": ["  Line 2: LogDebug(sb.ToString());  [StringBuilder sb]", "pii-log-ok", "guardrails/privacy.md"], "stderr_lacks": ["A word in front"]},
     {"id": "smoke: both blocks", "exit": 2, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": "console.log(user.email, body);\n"}}, "stderr_contains": ["A word in front does not help", "whole request or response body"]},
+    {"id": "smoke: chain marker help", "exit": 2, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": "logger.child({ id }).info(body);\n"}}, "stderr_contains": ["final chain link", "middle-link marker"]},
     {"id": "smoke: path that UTF-8 cannot hold", "exit": 2, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a\ud800.ts", "content": "console.log(body);"}}},
     {"id": "smoke: clean write", "exit": 0, "stdout_empty": true, "stdin": {"tool_name": "Write", "tool_input": {"file_path": "a.ts", "content": "console.log(user.id);\n"}}},
     {"id": "smoke: empty stdin", "exit": 0, "stdout_empty": true, "stdin_text": ""},

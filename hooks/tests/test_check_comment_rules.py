@@ -1,5 +1,7 @@
 """Tests for hooks/check-comment-rules.py: the script runs as a hook, only exit codes count."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import shutil
@@ -32,6 +34,10 @@ PASSING = (
     "// Step #3 of the checkout.",
     "// The border colour is #eee.",
     "// Retries 5 times.",
+    "// if this is set, Foo(x) runs",
+    "// while waiting; do nothing",
+    "// if the cart is empty; then stop",
+    "// for Foo(x) callers",
     "// The API returns local times, so convert before comparing.",
     "// Removes the entry from the cache.",
     "// See issue 12.",
@@ -82,6 +88,32 @@ class CommentRulesTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.check(text), 0)
 
+    def test_uppercase_code_extensions_are_checked(self):
+        self.assertEqual(self.check("// For #456.", "Cart.CS"), 2)
+        self.assertEqual(self.check("<div>{/* <Spinner /> */}</div>", "View.TSX"), 2)
+
+    def test_colours_pass_but_other_bare_numbers_block(self):
+        for text in ("// Colour #222", "// Colour #abc", "// Colour #aaaaaa", "// Colour #abcdef"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), 0)
+        for text in ("// Colour #122", "// Colour #654321", "// Issue #222"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), 2)
+
+    def test_keyword_prose_passes_but_code_shaped_text_blocks(self):
+        self.assertEqual(self.check("// using a short lock for two writers (rarely)"), 0)
+        self.assertEqual(self.check("// return the cached value when fresh"), 0)
+        self.assertEqual(self.check("// static content for readers (images)"), 0)
+        self.assertEqual(self.check("// return TotalFor(cart)"), 2)
+        self.assertEqual(self.check("// using (var stream = Open(path))"), 2)
+        self.assertEqual(self.check("// static void Run(string[] args)"), 2)
+
+    def test_a_closed_block_ends_before_code_and_later_comments(self):
+        self.assertEqual(self.check("/* Shows the total */ Utilise()"), 0)
+        self.assertEqual(self.check("var total = 1; /* See PR 12 */"), 0)
+        self.assertEqual(self.check("/* Shows the total */ var total = 1; // Utilise the cache"), 2)
+        self.assertEqual(self.check("/* Shows the total */ var total = 1; /* See PR 12 */"), 2)
+
     def test_edit_checks_the_new_text(self):
         self.assertEqual(self.run_hook(self.repo / "a.ts", "// For #456.", tool="Edit"), 2)
 
@@ -122,6 +154,69 @@ class CommentRulesTest(unittest.TestCase):
                       b'{"tool_name": "Bash", "tool_input": {"command": "ls"}}'):
             with self.subTest(stdin=stdin):
                 self.assertEqual(self.run_raw(stdin), 0)
+
+
+class KeptCommentsTest(unittest.TestCase):
+    """A call may keep the comments of the text it replaces. The repo here is a temp folder, and the hook gets
+    another folder as its temp folder, so that it still reads the repo."""
+
+    def setUp(self):
+        folders = [tempfile.TemporaryDirectory() for _ in range(2)]
+        for folder in folders:
+            self.addCleanup(folder.cleanup)
+        self.repo, temp = (Path(folder.name) for folder in folders)
+        (self.repo / ".git").mkdir()
+        self.env = dict(os.environ, TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+
+    def code(self, tool, tool_input):
+        data = {"tool_name": tool, "tool_input": tool_input, "cwd": str(self.repo)}
+        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(data).encode(), env=self.env,
+                              capture_output=True, timeout=30).returncode
+
+    def edit(self, old, new, name="Cart.cs"):
+        return self.code("Edit", {"file_path": str(self.repo / name), "old_string": old, "new_string": new})
+
+    def write_over(self, on_disk, content, path=None):
+        """Returns the exit code of a Write over a file that holds the bytes `on_disk`."""
+        (self.repo / "Cart.cs").write_bytes(on_disk)
+        return self.code("Write", {"file_path": path or str(self.repo / "Cart.cs"), "content": content})
+
+    def test_edit_keeps_the_comments_of_its_old_text(self):
+        old = "// See PR 12.\nint total = 0;\n"
+        self.assertEqual(self.edit(old, "// See PR 12.\nint total = 1;\n"), 0)
+        self.assertEqual(self.edit(old, "int total = 1; // See PR 12.\n"), 0)
+
+    def test_edit_blocks_what_the_old_text_does_not_hold(self):
+        old = "// See PR 12.\n"
+        for new in (old + old, old + "// See PR 13.\n", "// Also see PR 12.\n"):
+            with self.subTest(new=new):
+                self.assertEqual(self.edit(old, new), 2)
+
+    def test_edit_blocks_old_code_that_becomes_a_comment(self):
+        self.assertEqual(self.edit("var total = Sum(items);\n", "// var total = Sum(items);\n"), 2)
+
+    def test_edit_does_not_read_the_rest_of_the_file(self):
+        (self.repo / "Cart.cs").write_text("// See PR 12.\nint total = 0;\n", encoding="utf-8")
+        self.assertEqual(self.edit("int total = 0;\n", "// See PR 12.\nint total = 1;\n"), 2)
+
+    def test_edit_keeps_a_jsx_comment_only_as_a_jsx_comment(self):
+        jsx = "<div>{/* <Spinner /> */}</div>"
+        self.assertEqual(self.edit(jsx, "<main>" + jsx + "</main>", "View.tsx"), 0)
+        self.assertEqual(self.edit("// <Spinner />", jsx, "View.tsx"), 2)
+
+    def test_write_keeps_the_comments_of_the_file(self):
+        for on_disk in (b"// See PR 12.\n", b"\xef\xbb\xbf// See PR 12.\r\nint total = 0;\r\n"):
+            with self.subTest(on_disk=on_disk):
+                self.assertEqual(self.write_over(on_disk, "// See PR 12.\nint total = 1;\n"), 0)
+
+    def test_write_finds_the_file_from_cwd(self):
+        self.assertEqual(self.write_over(b"// See PR 12.\n", "// See PR 12.\n", path="Cart.cs"), 0)
+
+    def test_write_blocks_one_more_copy(self):
+        self.assertEqual(self.write_over(b"// See PR 12.\n", "// See PR 12.\n// See PR 12.\n"), 2)
+
+    def test_write_over_a_file_that_is_not_utf8_blocks(self):
+        self.assertEqual(self.write_over("// See PR 12.\n".encode("utf-16"), "// See PR 12.\n"), 2)
 
 
 if __name__ == "__main__":

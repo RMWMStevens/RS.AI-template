@@ -1,5 +1,7 @@
 """Tests of which builds and changes take one of the places (docs/autopilot.md → Builds at once), which wait for a place or
 for a merge, and of loading a module once. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import os
@@ -21,8 +23,7 @@ URL = "https://github.com/o/r/pull/3"
 class Places(unittest.TestCase):
     def setUp(self):
         ap._small.clear()
-        for folder in (ap.HOME, ap.ITEMS, ap.NOTES):  # test_autopilot's tearDownModule removes them when its tests ended first
-            os.makedirs(folder, exist_ok=True)
+        base.make_folders()
         self.big, self.small = self.repo(), self.repo("Test memory: 0.6 GB (peak of the checks, build included)")
         self.spawned, self.started, self.prs = [], [], {}
         patch = unittest.mock.patch.multiple(

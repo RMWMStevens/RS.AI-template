@@ -1,4 +1,6 @@
 """Checks the command files for `$` and one digit, which Claude Code can fill in with an argument."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import re
 import unittest
 from pathlib import Path

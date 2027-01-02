@@ -1,6 +1,7 @@
 """Runs hooks/compaction.py the way Claude Code starts it, against throwaway transcripts and a throwaway temp folder."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -12,19 +13,14 @@ import time
 import unittest
 from pathlib import Path
 
+from git_fixture import load
+
 HOOKS = Path(__file__).resolve().parent.parent
 HOOK = HOOKS / "compaction.py"
 STATUSLINE = HOOKS.parent / "scripts" / "statusline.py"
 
 # What a subagent's own compaction adds to the hook input (test run on Claude Code 2.1.358, 24 Dec 2026)
 SUBAGENT = {"agent_id": "a1", "agent_type": "general-purpose"}
-
-
-def load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def assistant(context, model="claude-opus-5-6"):
@@ -55,11 +51,15 @@ class CompactionHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def size(self, session="s-1", **extra):
-        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "session_id": session,
-                   "transcript_path": self.transcript, **extra}
+    def size(self, session="s-1", event="PostToolBatch", **extra):
+        payload = {"hook_event_name": event, "session_id": session, "transcript_path": self.transcript,
+                   "tool_calls": [{"tool_name": "Bash", "tool_response": "x"}], **extra}
         out = self.run_hook("size", payload).stdout.strip()
-        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
+        if not out:
+            return None
+        answer = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(answer["hookEventName"], event)  # Claude Code drops an answer for another event
+        return answer["additionalContext"]
 
     def test_summary_asks_for_each_handover_part_and_the_own_compact_instructions(self):
         out = self.run_hook("summary", {"hook_event_name": "PreCompact", "trigger": "auto"}).stdout
@@ -78,7 +78,7 @@ class CompactionHookTests(unittest.TestCase):
         self.assertLess(len(out), 10_000)
 
     def test_summary_without_the_preferences_part_still_asks_for_the_handover_and_says_so(self):
-        module = load(HOOK, "compaction_missing")
+        module = load("compaction_missing", HOOK)
         module.PREFERENCES = os.path.join(self.tmp, "gone.md")
         with self.assertRaises(OSError):
             module.compact_instructions()
@@ -190,7 +190,7 @@ class CompactionHookTests(unittest.TestCase):
         self.assertIsNone(self.size())
 
     def test_a_marker_made_by_a_parallel_call_stops_a_second_warning(self):
-        module = load(HOOK, "compaction_race")
+        module = load("compaction_race", HOOK)
         module.STATE = self.state
         path = module.marker("s-1")
         self.assertTrue(module.mark(path))
@@ -213,7 +213,7 @@ class CompactionHookTests(unittest.TestCase):
         self.assertFalse(os.path.exists(old))
 
     def test_the_warning_point_equals_where_the_status_line_turns_yellow(self):
-        hook, status = load(HOOK, "compaction_warn"), load(STATUSLINE, "statusline_takeover")
+        hook, status = load("compaction_warn", HOOK), load("statusline_takeover", STATUSLINE)
         self.assertEqual((hook.WARN_TOKENS, hook.SONNET_WARN_TOKENS), (status.SIZE_WARN, status.SONNET_SIZE_WARN))
 
 

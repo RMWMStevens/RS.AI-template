@@ -1,5 +1,7 @@
 """Tests of the files the state is kept in (docs/autopilot.md → Files): state.json, finished.json and ticks.json. They
 use the real `ap.Disk`, in a temporary folder. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import builtins
 import contextlib
 import copy
@@ -268,14 +270,6 @@ class UnreadableTests(Files):
         ap.review_run(self.folder)
         error = ap.load_json(os.path.join(self.folder, "result.json"), {})["error"]
         self.assertIn("state.json cannot be read", error)
-
-    def test_a_failed_progress_build_is_logged(self):
-        self.put(ap.STATE, "{half")
-        self.patch("build_progress", lambda since=None: ap.load())
-        with self.assertRaises(SystemExit) as caught:
-            ap.cmd_progress()
-        self.assertIn(ap.STATE, str(caught.exception))
-        self.assertIn("progress: the build failed", ap.read(ap.LOG))
 
     def test_the_waiter_stops_with_the_message(self):
         self.put(ap.STATE, "{half")

@@ -1,32 +1,48 @@
 """Run the hook tests, the scripts' tests (scripts/*/tests) and the add-ons' tests (addons/*/tests) in parallel, 8 runs at a time. This
-is the normal check, before you report a change ready.
+is the normal check, before you report a change ready. `--runs N` runs N at a time, for a PC with less memory.
 
 Each test file runs as one process, except the big ones in SPLIT, whose tests are dealt over several processes.
 That is safe because each run gets its own temp folders: test_me_sync.py also takes a free port per test,
 test_me_sync.py, test_vibe_run.py and test_vibe_backend.py copy their repos into a new temp folder in each setUp,
 and test_autopilot.py (which test_vibe_backend.py imports) makes a new RS_AUTOPILOT_HOME at import. Importing
 test_autopilot.py takes about 0.5 s and its tests are short, so they run in groups. The git-heavy files build their
-repos once per process and copy them for each test, so they run 5 tests per process: the whole run took 141 s, against
-150 s with 3 per process and 183 s with 1 per process (21 Dec 2026).
+repos once per process and copy them for each test, so they run 5 tests per process.
 
 The template's tests (scripts/template/tests) run only when a file under TEMPLATE differs from origin/main (committed,
 uncommitted or new), or git cannot say: they are slow and make git repos.
 
-Usage, from the RS.AI folder:  python hooks/tests/run_parallel.py
-Prints the output of each failed run. Exit 1 when any run failed. To debug one failure, run that file or test on
-its own from its folder, for example  python -m unittest test_autopilot.LoopTests.test_name
+Usage, from the RS.AI folder:  python hooks/tests/run_parallel.py [--runs N]
+Prints the seconds of each run, longest first, then the output of each failed run. Exit 1 when any run failed.
+To debug one failure, run that file or test on its own from its folder, for example
+python -m unittest test_autopilot.LoopTests.test_name
 """
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import argparse
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from git_fixture import remove_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 FOLDERS = [ROOT / "hooks" / "tests", *sorted(ROOT.glob("scripts/*/tests")), *sorted(ROOT.glob("addons/*/tests"))]
 SPLIT = {"test_vibe_backend": 5, "test_vibe_run": 5, "test_me_sync": 5, "test_autopilot": 10}  # tests per process
 TEMPLATE = ("scripts/template", "addons/template")  # the files whose change runs the template's tests
+# The files whose runs took 20 s or more in the Windows test (31 Dec 2026), longest first: they start first, so none
+# of them runs on alone at the end. On Windows only: on Linux other files are long, and with this order the whole run
+# took longer there. The seconds that a run prints show when this list is out of date.
+WINDOWS = os.name == "nt"
+FIRST = ("test_windows_runner", "test_check_destructive_git", "test_windows_autopilot", "test_fresh_code",
+         "test_vm_phones", "test_vm_remove", "test_vm_profiles", "test_review", "test_vm_update_pc", "test_vibe_checks",
+         "test_vibe_backend", "test_run_tree", "test_second_review", "test_setup_ps1", "test_guard_forms")
 
 
 def template_changed(root=ROOT):
@@ -67,9 +83,21 @@ def ids_of(folder, stem):
     return ids
 
 
+def start_order(jobs):
+    """The runs in the order they start: on Windows the files of FIRST, then the others as they came."""
+    if not WINDOWS:
+        return jobs
+
+    def rank(job):
+        stem = job[1][0].partition(".")[0]
+        return FIRST.index(stem) if stem in FIRST else len(FIRST)
+
+    return sorted(jobs, key=rank)
+
+
 def runs_of(folder):
     """The (folder, test names) of each process. Within each folder, whole files go first, then the split files,
-    so a long whole file does not start last."""
+    so a long whole file that FIRST does not name does not start last."""
     whole, split = [], []
     for path in sorted(folder.glob("test*.py")):
         if path.stem not in SPLIT:
@@ -82,26 +110,62 @@ def runs_of(folder):
 
 
 def run(job):
+    """Returns the job, the process's result and the seconds it took."""
     folder, names = job
-    return job, subprocess.run([sys.executable, "-B", "-m", "unittest", *names], cwd=folder, capture_output=True,
-                               text=True, encoding="utf-8", errors="replace")
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-B", "-m", "unittest", *names], cwd=folder, capture_output=True,
+                            text=True, encoding="utf-8", errors="replace")
+    return job, result, time.monotonic() - started
 
 
-def main():
+def label(job):
+    """The file of a run, and for a split file also which of its tests it holds."""
+    folder, names = job
+    stem, _, first = names[0].partition(".")
+    name = f"{folder.relative_to(ROOT).as_posix()}/{stem}"
+    return f"{name} ({len(names)} tests from {first})" if first else name
+
+
+def main(argv=()):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runs", type=int, default=8)
+    at_once = parser.parse_args(list(argv)).runs
     folders = FOLDERS
     template_tests = ROOT / "scripts" / "template" / "tests"
     if template_tests in folders and not template_changed():
         folders = [folder for folder in folders if folder != template_tests]
         print("template tests skipped: no file of the template differs from origin/main", flush=True)
-    jobs = [job for folder in folders for job in runs_of(folder)]
-    with ThreadPoolExecutor(8) as pool:
-        failed = [(job, result) for job, result in pool.map(run, jobs) if result.returncode]
+    jobs = start_order([job for folder in folders for job in runs_of(folder)])
+    with ThreadPoolExecutor(at_once) as pool:
+        done = list(pool.map(run, jobs))
+    failed = [(job, result) for job, result, _ in done if result.returncode]
     sys.stdout.reconfigure(errors="replace")  # a redirected output is cp1252 on Windows: an odd character must not hide the report
+    print("seconds per run, longest first:")
+    for job, _, seconds in sorted(done, key=lambda item: item[2], reverse=True):
+        print(f"{seconds:7.1f} s  {label(job)}")
     for (folder, names), result in failed:
         print(f"FAILED in {folder.relative_to(ROOT)}: {' '.join(names)}\n{result.stderr}{result.stdout}")
     print(f"{len(jobs) - len(failed)} of {len(jobs)} runs passed")
     return 1 if failed else 0
 
 
+@contextlib.contextmanager
+def own_temp():
+    """One temp folder for this process and the ones it starts, removed at the end, also after a failed run or Ctrl+C:
+    tests leave folders behind, and /tmp can be in memory."""
+    folder = tempfile.mkdtemp(prefix="rst-")  # short: Windows paths and Unix sockets have a length limit
+    try:
+        with unittest.mock.patch.dict(os.environ, dict.fromkeys(("TMPDIR", "TEMP", "TMP"), folder)), \
+                unittest.mock.patch.object(tempfile, "tempdir", folder):
+            yield folder
+    finally:
+        try:
+            remove_tree(folder)
+        except OSError as e:  # the result of the run stands; on Windows a process can still hold a file
+            print(f"could not remove the run's temp folder {folder}: {e}", file=sys.stderr)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    with own_temp():
+        code = main(sys.argv[1:])
+    sys.exit(code)

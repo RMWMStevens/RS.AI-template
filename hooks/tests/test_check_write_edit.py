@@ -4,6 +4,8 @@ Tests for check-write-edit.py: how it runs checks, and that the real checks act 
 Run from the RS.AI folder:  python hooks/tests/run_parallel.py
 """
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import runpy
@@ -13,6 +15,8 @@ import sys
 import tempfile
 import unittest
 
+from own_home import unmarked
+
 HOOKS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 RUNNER = os.path.join(HOOKS, "check-write-edit.py")
 SETTINGS = os.path.join(HOOKS, "..", "settings", "settings.template.json")
@@ -20,8 +24,9 @@ MODULE = runpy.run_path(RUNNER)
 GROUPS = MODULE["GROUPS"]
 
 
-def python(script, *args, payload=b"{}"):
-    done = subprocess.run([sys.executable, "-I", script, *args], input=payload, capture_output=True, timeout=60)
+def python(script, *args, payload=b"{}", env=None):
+    done = subprocess.run([sys.executable, "-I", script, *args], input=payload, env=env, capture_output=True,
+                          timeout=60)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -52,8 +57,20 @@ class FakeChecks(unittest.TestCase):
         return python(self.runner, "write-edit", payload=payload)
 
     def test_quiet_checks_give_no_output(self):
-        noisy = "import sys\nprint('only a note', file=sys.stderr)\n"
-        self.assertEqual(self.run_fakes(noisy), (0, b"", b""))
+        self.assertEqual(self.run_fakes("pass\n"), (0, b"", b""))
+
+    def test_notes_of_passing_checks_are_passed_on(self):
+        code, out, err = self.run_fakes(
+            "import sys\nsys.stderr.write('first note')\n",
+            "pass\n",
+            "import sys\nsys.stderr.write('second note')\n",
+        )
+        self.assertEqual((code, out, err), (0, b"", b"first notesecond note"))
+
+    def test_a_block_leaves_out_the_notes(self):
+        code, _, err = self.run_fakes("import sys\nsys.stderr.write('only a note')\n",
+                                      "import sys\nsys.stderr.write('a block')\nsys.exit(2)\n")
+        self.assertEqual((code, err), (2, b"a block"))
 
     def test_a_block_wins_and_every_check_still_runs(self):
         code, out, err = self.run_fakes(
@@ -164,7 +181,8 @@ def samples(repo):
     """
     Returns the sample inputs of each group. `repo` is a folder with a `.git`, which the comment rules need.
 
-    Secrets are put together here, so this file itself holds none.
+    Secrets are put together here, so this file itself holds none. A command that deletes carries its mark: take it
+    off with `unmarked` before a check reads the sample.
     """
     secrets = [
         'var accessKey = "' + "AKIA" + 'Q7ZP4M2K9XW3B6TN";',
@@ -195,21 +213,28 @@ def samples(repo):
         *(write(os.path.join(repo, "Notes.cs"), text) for text in comments),
         {"tool_name": "Read", "tool_input": {"file_path": "C:/x/src/Lib/Cart.cs"}},
     ]
-    git = [
+    commands = [
         "git status",
         "git push --force origin main",
         "git reset --hard HEAD~3",
-        "git clean -fdx",
+        "git DELETE-clean -fdx",
         "git branch -D feature",
         "taskkill /IM node.exe /F",
+        "DELETE-rm -rf ~/Documents",
+        "claude -p hello",
+        "cat ~/.ssh/id_ed25519",
     ]
-    encoded = {
-        "write-edit": [json.dumps(item, ensure_ascii=False).encode("utf-8") for item in write_edit],
-        "shell": [json.dumps(shell(command)).encode("utf-8") for command in git],
+    reads = [
+        {"tool_name": "Read", "tool_input": {"file_path": "~/.ssh/id_ed25519"}},
+        {"tool_name": "Read", "tool_input": {"file_path": "C:/x/src/Lib/Cart.cs"}},
+        {"tool_name": "Grep", "tool_input": {"pattern": "key", "path": "~/.ssh"}},
+    ]
+    return {
+        # Only the write-edit checks let input that is not JSON pass: some checks of the other groups then fail on purpose.
+        "write-edit": [json.dumps(item, ensure_ascii=False) for item in write_edit] + ["not json"],
+        "shell": [json.dumps(shell(command)) for command in commands],
+        "read": [json.dumps(item) for item in reads],
     }
-    for payloads in encoded.values():
-        payloads.append(b"not json")
-    return encoded
 
 
 class RealChecks(unittest.TestCase):
@@ -222,9 +247,13 @@ class RealChecks(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, repo, ignore_errors=True)
         os.mkdir(os.path.join(repo, ".git"))
         cls.samples = samples(repo)
+        # A home where nobody allowed unattended agents, so the check on them has something to block.
+        home = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(home.cleanup)
+        cls.env = dict(os.environ, HOME=home.name, USERPROFILE=home.name)
         cls.alone = {
-            group: [[python(os.path.join(HOOKS, name), payload=payload) for name in names]
-                    for payload in cls.samples[group]]
+            group: [[python(os.path.join(HOOKS, name), payload=unmarked(payload).encode("utf-8"), env=cls.env)
+                     for name in names] for payload in cls.samples[group]]
             for group, names in GROUPS.items()
         }
 
@@ -235,9 +264,10 @@ class RealChecks(unittest.TestCase):
                     codes = [code for code, _, _ in results]
                     expected = 2 if 2 in codes else 1 if any(codes) else 0
                     blocked = b"\n".join(err for code, _, err in results if code == 2)
+                    notes = b"".join(err for code, _, err in results if code == 0)
                     printed = b"".join(out.strip() for _, out, _ in results)
-                    code, out, err = python(RUNNER, group, payload=payload)
-                    self.assertEqual((code, out.strip(), err), (expected, printed, blocked))
+                    code, out, err = python(RUNNER, group, payload=unmarked(payload).encode("utf-8"), env=self.env)
+                    self.assertEqual((code, out.strip(), err), (expected, printed, blocked if expected else notes))
 
     def test_no_check_crashes_on_a_sample(self):
         for group, names in GROUPS.items():
@@ -247,8 +277,13 @@ class RealChecks(unittest.TestCase):
                         self.assertIn(code, (0, 2), err.decode("utf-8", "replace"))
 
     def test_every_check_blocks_a_sample(self):
+        # In the autopilot's VM an unattended agent may always start, so that check blocks nothing there.
+        unattended = os.path.join(HOOKS, "..", "scripts", "unattended.py")
+        free = python(unattended, "state", env=self.env)[1].strip() == b"allowed"
         for group, names in GROUPS.items():
             for position, name in enumerate(names):
+                if free and name == "check-unattended.py":
+                    continue
                 with self.subTest(name):
                     blocked = any(results[position][0] == 2 for results in self.alone[group])
                     self.assertTrue(blocked, f"add a sample that {name} blocks")
@@ -258,6 +293,83 @@ class RealChecks(unittest.TestCase):
         code, out, err = MODULE["run_group"]("write-edit", payload)
         self.assertEqual((code, out), (2, b""))
         self.assertIn(b"IConfiguration", err)
+
+
+class StageChat(unittest.TestCase):
+    """In a chat of an RS Autopilot stage, the shell and write-edit groups run the autopilot's guard as well."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.item = os.path.join(self.folder, "items", "feature")
+        os.makedirs(self.item)
+        self.mark = os.path.join(self.item, "autopilot.on")
+        with open(self.mark, "w", encoding="utf-8"):
+            pass
+
+    def answer(self, group, call, stage="build", item=None, runner=RUNNER):
+        env = {name: value for name, value in os.environ.items() if name not in ("RS_CHAT_STAGE", "RS_STAGE_ITEM")}
+        if stage is not None:
+            env["RS_CHAT_STAGE"] = stage
+            env["RS_STAGE_ITEM"] = self.item if item is None else item
+        return python(runner, group, payload=json.dumps(call).encode("utf-8"), env=env)
+
+    def test_only_a_stage_chat_may_not_merge(self):
+        self.assertEqual(self.answer("shell", shell("gh pr merge 7"), stage=None)[0], 0)
+        code, _, err = self.answer("shell", shell("gh pr merge 7"))
+        self.assertEqual(code, 2)
+        self.assertIn(b"BLOCKED by the RS Autopilot guard", err)
+
+    def test_only_a_stage_chat_may_not_write_the_guards_own_file(self):
+        self.assertEqual(self.answer("write-edit", write(self.mark, ""), stage=None)[0], 0)
+        self.assertEqual(self.answer("write-edit", write(self.mark, ""))[0], 2)
+
+    def test_the_guard_gets_the_stage(self):
+        call = write(os.path.join(HOOKS, "..", "docs", "new.md"), "# Title\n")
+        self.assertEqual(self.answer("write-edit", call, stage="build")[0], 0)
+        self.assertEqual(self.answer("write-edit", call, stage="ask")[0], 2)
+
+    def test_the_guard_and_a_check_both_say_why(self):
+        call = write("C:/x/src/Lib/Cart.cs", "class Cart(IConfiguration c) { }")
+        code, _, err = self.answer("write-edit", call, stage="ask")
+        self.assertEqual(code, 2)
+        self.assertIn(b"RS Autopilot", err)
+        self.assertIn(b"IOptions", err)
+
+    def test_reads_have_no_guard(self):
+        call = {"tool_name": "Read", "tool_input": {"file_path": "C:/x/src/Lib/Cart.cs"}}
+        self.assertEqual(self.answer("read", call, stage="ask", item="")[0], 0)
+
+    def test_a_stage_without_a_features_folder_blocks(self):
+        for label, stage, item in (("no folder", "build", ""), ("another folder", "build", self.folder),
+                                   ("an empty stage", "", None)):
+            with self.subTest(label):
+                code, _, err = self.answer("shell", shell("git status"), stage=stage, item=item)
+                self.assertEqual(code, 2)
+                self.assertIn(b"names a stage", err)
+
+    def test_a_released_chat_is_not_guarded(self):
+        os.replace(self.mark, os.path.join(self.item, "autopilot.off"))
+        self.assertEqual(self.answer("shell", shell("gh pr merge 7"))[0], 0)
+
+    def test_a_missing_or_broken_guard_is_no_pass(self):
+        hooks = os.path.join(self.folder, "rs", "hooks")
+        guard = os.path.join(self.folder, "rs", "scripts", "autopilot", "hooks")
+        os.makedirs(hooks)
+        os.makedirs(guard)
+        runner = shutil.copy(RUNNER, hooks)
+        for name in GROUPS["shell"]:
+            with open(os.path.join(hooks, name), "w", encoding="utf-8") as file:
+                file.write("pass\n")
+
+        # The settings block on every failed hook (`onFailure`).
+        self.assertEqual(self.answer("shell", shell("git status"), runner=runner)[0], 1, "missing")
+        with open(os.path.join(guard, "guard.py"), "w", encoding="utf-8") as file:
+            file.write("raise RuntimeError('broken on purpose')\n")
+        code, _, err = self.answer("shell", shell("git status"), runner=runner)
+        self.assertEqual(code, 1)
+        self.assertIn(b"broken on purpose", err)
 
 
 class Wiring(unittest.TestCase):
@@ -276,7 +388,10 @@ class Wiring(unittest.TestCase):
             with self.subTest(name), open(os.path.join(HOOKS, name), encoding="utf-8") as file:
                 source = file.read()
                 if "json.load(sys.stdin)" in source or "sys.stdin.read(" in source:
-                    self.assertIn("sys.stdin.reconfigure(encoding=", source)
+                    # Set on stdin itself, or in a loop over the streams that starts with stdin.
+                    self.assertRegex(source, r"sys\.stdin\.reconfigure\(encoding="
+                                             r"|for stream in \(sys\.stdin,[^)]*\):\s+(?:try:\s+)?"
+                                             r"stream\.reconfigure\(encoding=")
 
 
 if __name__ == "__main__":
