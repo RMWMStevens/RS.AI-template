@@ -1,12 +1,14 @@
 """Removes old background chats of Claude Code, whose scratch folders it never clears itself. The autopilot's loop starts
-this once a day, detached (docs/autopilot.md, Clean-up of old chats).
+this once a day, detached, and each hour with a short age while disk space is low (docs/autopilot.md, Clean-up of old
+chats).
 
-    python chat_cleanup.py [--folder <autopilot folder>] [--dry-run]
+    python chat_cleanup.py [--folder <autopilot folder>] [--hours <idle hours>] [--dry-run]
 
 A chat goes with `claude rm`, which keeps its conversation (`claude --resume` finds it) and refuses a worktree with work
 in it. The result is in `<folder>/chat-cleanup.json`, and the loop tells each of its problems once.
 """
 import argparse
+import contextlib
 import glob
 import importlib.util
 import json
@@ -26,19 +28,22 @@ ENDED = ("done", "stopped", "failed")  # the states of a chat that does no work 
 DAYS = 3  # how long nothing in a chat's folder has changed before it goes
 CHAT_ID = re.compile(r"[0-9a-f]{8}")
 NOT_REMOVED = "claude rm did not remove it"
+LINKED = "its folder is a link"  # what it leads to is not this chat's to change or remove
 # Tried on 27 Dec 2026: `claude rm` exits 1 on a folder without state.json ("couldn't remove ...")
 CUT_OFF = "a removal of it was cut off, and `claude rm` cannot finish it: delete"
 RM_LIMIT = 600  # seconds for one `claude rm`: it deletes the chat's scratch files too
 
 
-def load_run():
-    spec = importlib.util.spec_from_file_location("run_tree", HERE / "run_tree.py")
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.outcome
+    return module
 
 
-run = load_run()
+run = load("run_tree").outcome
+git_work = load("git_work")
+item_temp = load("autopilot/item_temp")
 
 
 def autopilot_folder():
@@ -71,79 +76,107 @@ def autopilot_text(folder):
 
 
 def look(folder):
-    """(time of the newest change, the git checkouts) in a chat's folder. Links are not followed."""
-    newest, checkouts, todo = 0, [], [str(folder)]
-    while todo:
-        path = todo.pop()
-        with os.scandir(path) as entries:
-            for e in entries:
-                if e.name == ".git":
-                    checkouts.append(path)
-                if e.is_symlink() or e.is_junction():
-                    continue
-                if e.is_dir():
-                    todo.append(e.path)
-                else:
-                    newest = max(newest, e.stat().st_mtime)
-    return newest, checkouts
+    """(time of the newest change, the git repos) in a chat's folder, each repo as (path, bare): a folder with a `.git`, or
+    one that is a git folder by itself (`bare`). Links are not followed."""
+    newest, repos = 0, []
+    for path, entries in git_work.walk(str(folder)):
+        if git_work.is_bare(path, {e.name: e for e in entries}):
+            repos.append((path, True))
+        for e in entries:
+            if e.name == ".git":
+                repos.append((path, False))
+            if not (e.is_symlink() or e.is_junction() or e.is_dir()):
+                newest = max(newest, e.stat().st_mtime)
+    return newest, repos
 
 
-def unsaved(checkout, chat):
-    """Why the git work in `checkout` may exist nowhere else, or "". A repo with no `origin`, or with one inside the chat's
-    own folder, is test data."""
-    def git(*args):
-        return run(["git", "--no-optional-locks", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C", checkout, *args], 60)
+def dead_link(repo, chat):
+    """True when `repo/.git` is an empty file, or a file that names a git folder which is gone and lay in the chat's own
+    folder: what a test or a cache left, with no repo behind it."""
+    link = os.path.join(repo, ".git")
+    try:
+        if not os.path.isfile(link):
+            return False
+        text = Path(link).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return False
+    if not text:
+        return True
+    if not text.startswith("gitdir:"):
+        return False
+    target = os.path.realpath(os.path.join(repo, text.removeprefix("gitdir:").strip()))
+    inside = os.path.normcase(os.path.realpath(chat)) + os.sep
+    return os.path.normcase(target).startswith(inside) and not os.path.exists(target)
 
-    _, origin, err = git("config", "--get", "remote.origin.url")
+
+def unsaved(repo, chat, bare=False):
+    """Why the git work in `repo` may exist nowhere else, or "". Test data is: a repo below a `pytest-of-{user}` folder of
+    the chat, one with no `origin` or with one inside the chat's own folder, and a dead link (`dead_link`)."""
+    if any(part.startswith("pytest-of-") for part in os.path.relpath(repo, chat).split(os.sep)):
+        return ""
+    at = [f"--git-dir={repo}"] if bare else ["-C", repo]
+    _, origin, err = git_work.outcome(*at, "config", "--get", "remote.origin.url")
     if err:
-        return f"git config failed in {checkout}: {err[:200]}"
+        return "" if not bare and dead_link(repo, chat) else f"git config failed in {repo}: {err[:200]}"
     if not origin:
         return ""
     if os.path.normcase(os.path.abspath(origin)).startswith(os.path.normcase(os.path.abspath(chat)) + os.sep):
         return ""
-    code, out, err = git("status", "--porcelain")
-    if code != 0:
-        return f"git status failed in {checkout}: {err[:200]}"
-    if out:
-        return f"uncommitted changes in {checkout}"
-    # In a worktree of another repo these would name that repo's branches and stash, which stay. The glob gives no error
-    # in a repo without a stash
-    own = [] if os.path.isfile(os.path.join(checkout, ".git")) else ["--branches", "--glob=refs/stas[h]"]
-    code, out, err = git("log", "--oneline", "HEAD", *own, "--not", "--remotes")
-    if code != 0:
-        return f"git log failed in {checkout}: {err[:200]}"
-    return f"commits that are on no remote in {checkout}" if out else ""
+    if bare:
+        revs = ["--all"]
+    else:
+        # In a worktree of another repo these would name that repo's branches and stash, which stay. The glob gives no error
+        # in a repo without a stash
+        own = [] if os.path.isfile(os.path.join(repo, ".git")) else ["--branches", "--glob=refs/stas[h]"]
+        revs = ["HEAD", *own]
+    try:
+        lost = git_work.unsaved(repo, [*revs, "--not", "--remotes"], bare)
+    except OSError as e:
+        return f"git could not tell what is saved in {repo}: {str(e)[:200]}"
+    return f"{lost} in {repo}" if lost else ""
 
 
-def why_kept(chat, now, in_use, pins):
-    """Why the chat in folder `chat` stays, or "" when it may go. None: it is not old or not ended yet."""
+def is_link(chat):
+    return os.path.islink(chat) or os.path.isjunction(chat)
+
+
+def why_kept(chat, now, in_use, pins, age):
+    """Why the chat in folder `chat` stays, or "" when it may go. None: it has not ended, or something in it changed less
+    than `age` seconds ago."""
+    if is_link(chat):
+        return LINKED
     file = chat / "state.json"
     try:
         if ended := file.exists():
             if json.loads(file.read_text(encoding="utf-8")).get("state") not in ENDED:
                 return None
-            if now - file.stat().st_mtime < DAYS * 86400:
+            if now - file.stat().st_mtime < age:
                 return None
-        newest, checkouts = look(chat)
+        newest, repos = look(chat)
     except (OSError, ValueError, AttributeError) as e:
         return f"its folder could not be read: {e}"
-    if now - newest < DAYS * 86400:
+    if now - newest < age:
         return None
     if chat.name in pins:
         return "it is pinned"
     if chat.name in in_use:
         return "an RS Autopilot item that is not finished names it"
-    if why := next((why for c in checkouts if (why := unsaved(c, chat))), ""):
+    if why := next((why for path, bare in repos if (why := unsaved(path, chat, bare))), ""):
         return why
     return "" if ended else f"{CUT_OFF} {chat}"
 
 
 def remove(claude, home, chat):
     """Runs `claude rm` for the chat, on the account of the config folder `home`. Returns "" or why it failed."""
+    if is_link(chat):  # again: the git checks since `why_kept` began can take minutes
+        return LINKED
     env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
     if os.path.basename(home) != ".claude":
         env["CLAUDE_CONFIG_DIR"] = home
-    # At normal priority, as in autopilot.py's run_claude: a Claude daemon it starts also runs my own background chats
+    # A test may take a folder's write right away, and `claude rm` cannot empty such a folder
+    with contextlib.suppress(OSError):  # what stays closed, `claude rm` then names
+        item_temp.open_up(str(chat))
+    # At normal priority, as in autopilot_body.py's run_claude: a Claude daemon it starts also runs my own background chats
     code, out, err = run([claude, "rm", chat.name], RM_LIMIT, env=env,
                          flags=subprocess.NORMAL_PRIORITY_CLASS if os.name == "nt" else 0)
     if code == 0 and not chat.exists():
@@ -152,7 +185,7 @@ def remove(claude, home, chat):
     return f"{NOT_REMOVED}: {' '.join((err or out or 'no output').split())[:300]}"
 
 
-def clean(folder, dry_run=False):
+def clean(folder, dry_run=False, hours=DAYS * 24):
     """One run over every account. Returns the result it saved (a dry run saves none)."""
     result = {"at": f"{datetime.now():%Y-%m-%d %H:%M}", "removed": 0, "kept": {}, "problems": {}}
     problems = result["problems"]
@@ -168,7 +201,7 @@ def clean(folder, dry_run=False):
             for chat in sorted(jobs.iterdir()) if jobs.is_dir() else []:
                 if not CHAT_ID.fullmatch(chat.name) or not chat.is_dir():
                     continue
-                why = why_kept(chat, time.time(), in_use, pins)
+                why = why_kept(chat, time.time(), in_use, pins, hours * 3600)
                 if why is None:
                     continue
                 if not why and not dry_run:
@@ -199,9 +232,10 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(prog="chat_cleanup.py", description=ABOUT, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--folder", default=autopilot_folder())
+    ap.add_argument("--hours", type=int, default=DAYS * 24, help="how long a chat must be idle (default: %(default)s)")
     ap.add_argument("--dry-run", action="store_true", help="say what would go, and remove nothing")
     args = ap.parse_args()
-    return 1 if clean(args.folder, args.dry_run)["problems"] else 0
+    return 1 if clean(args.folder, args.dry_run, args.hours)["problems"] else 0
 
 
 for _addon in sorted(glob.glob(os.path.join(HERE.parent, "addons", "*", "chat_cleanup.py"))):

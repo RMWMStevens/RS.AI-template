@@ -30,19 +30,5 @@ The basics are in `me/personality.md` → Talking: short sentences, active voice
 
 ## Text I copy
 
-- Review findings are a list, not a table: copying a table row in a terminal drags the next cells along. Each item stands alone with severity, title, location, evidence and proposed fix.
+- Review findings are a numbered list, not a table: copying a table row in a terminal drags the next cells along. Each item stands alone with severity, title, location, evidence and proposed fix, so I can refer to one by number.
 - Tables are fine for read-only data.
-- Number findings and open points so I can refer to one by number.
-
-## Issues and PRs
-
-- Write a GitHub issue or PR number as a markdown link whose text is the number plus (part of) the title: `[#{n} ({title})](https://github.com/{owner}/{repo}/pull/{n})`. A bare number forces a lookup.
-- Where links do not render (commit messages), give number and title.
-
-## Code comments
-
-What to comment: the standards guardrail. Style:
-
-- As short as possible, with common words ("same as" not "mirrors", "groups" not "aggregates").
-- One idea per sentence.
-- Start with `Returns` by default. Use `Yields` only for iterators that use `yield`.

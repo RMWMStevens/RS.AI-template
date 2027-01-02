@@ -43,10 +43,25 @@ def main():
     let_go = off and not on
     if let_go or os.path.isdir(url.removeprefix("file://")):
         return 0
-    if why := refusal([line for line in sys.stdin.read().splitlines() if line.strip()]):
+    lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
+    if why := refusal(lines):
         print(f"BLOCKED by the RS Autopilot's pre-push check: {why}.", file=sys.stderr)
         return 1
+    if item:
+        record_branch(item, lines)
     return 0
+
+
+def record_branch(item, lines):
+    """Writes the pushed branch to the feature's folder: a rebuilt computer finds its PR by it (../saved_queue.py)."""
+    for line in lines:
+        target = line.split()[2]
+        if target.startswith("refs/heads/"):
+            try:
+                with open(os.path.join(item, "branch"), "w", encoding="utf-8") as f:
+                    f.write(target.removeprefix("refs/heads/"))
+            except OSError as e:  # the push goes on: only the lookup by branch is lost
+                print(f"RS Autopilot: the pushed branch is not recorded: {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -4,19 +4,24 @@ PreToolUse check for Write and Edit: blocks a mocked ILogger in C# test code.
 A test that does not check what was logged needs NullLogger<T>.Instance, not a mock.
 """
 import json
+import os
 import re
 import sys
 
-MOCKED_LOGGER = re.compile(r"\b(?:Mock|Mock\.Of|Substitute\.For)<\s*ILogger\b")
+HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)  # `python -I` leaves the script's folder out
+from cs_code import code_of  # noqa: E402
+
+MOCKED_LOGGER = re.compile(r"\b(?:Mock|Mock\.Of|Substitute\.For)<\s*(?:[\w.]+\.)?ILogger\b")
 
 
 def mock_lines(text):
     """Returns (number, line) for each code line that mocks ILogger."""
     found = []
     for number, line in enumerate(text.split("\n"), 1):
-        code = line.strip()
-        if not code.startswith(("//", "*")) and MOCKED_LOGGER.search(code):
-            found.append((number, code))
+        if MOCKED_LOGGER.search(code_of(line)):
+            found.append((number, line.strip()))
     return found
 
 
@@ -29,7 +34,7 @@ def main():
         return 0
     tool_input = data.get("tool_input", {})
     path = tool_input.get("file_path", "")
-    if not path.endswith(".cs") or "Tests" not in path:
+    if not path.lower().endswith(".cs") or "Tests" not in path:
         return 0
     found = mock_lines(tool_input.get("content") or tool_input.get("new_string") or "")
     if not found:

@@ -26,8 +26,8 @@ one-line count goes to stderr.
 The start date is the argument, else the "Last run:" date in ~/.rs-ai/inbox.md, else 30 days ago.
 
 Tested with Vibe 3.2.7 (store format v1). Another store format, or a chat folder with no meta.json, stops the script
-with a message: the format changed and this script needs the same change. A message id of an unknown kind is left
-out and counted on stderr.
+with a message: the format changed and this script needs the same change. A message id of an unknown kind, or a user
+message with no time, is left out and counted on stderr.
 """
 
 import functools
@@ -78,10 +78,11 @@ def local_day(created_ms) -> date:
 
 
 def read_chat(folder: Path) -> dict:
-    """The typed messages, the last reply and the denial count of one chat folder."""
+    """The typed messages, the last reply and the denial count of one chat folder. `prompts` and `unknown` hold the time
+    of each message left out, None when it has none."""
     store.check_format(folder, SCRIPT)
     meta = read_json(folder / "meta.json")
-    chat = {"meta": meta, "typed": [], "prompts": 0, "unknown": 0, "last_reply": (0, ""), "denials": 0}
+    chat = {"meta": meta, "typed": [], "prompts": [], "unknown": [], "last_reply": (0, ""), "denials": 0}
     for index_file in sorted((folder / "history-index").glob("*.json")):  # a chunk with no index is the model's context
         entries = read_json(folder / "chunks" / index_file.name)
         if not isinstance(entries, list):
@@ -95,16 +96,18 @@ def read_chat(folder: Path) -> dict:
             elif kind == "message" and role == "assistant" and isinstance(created, int):
                 if created >= chat["last_reply"][0] and entry_text(entry):
                     chat["last_reply"] = (created, entry_text(entry))
-            elif kind == "message" and role == "user" and isinstance(created, int):
+            elif kind == "message" and role == "user":
                 entry_id = str(entry.get("id", ""))
-                if entry_id.startswith(TYPED_ID):
+                if not isinstance(created, int):
+                    chat["unknown"].append(None)
+                elif entry_id.startswith(TYPED_ID):
                     text = clean(entry_text(entry))
                     if text not in ("", "[pasted]"):
                         chat["typed"].append((created, text))
                 elif entry_id.startswith(PROMPT_ID):
-                    chat["prompts"] += 1
+                    chat["prompts"].append(created)
                 else:
-                    chat["unknown"] += 1
+                    chat["unknown"].append(created)
     return chat
 
 
@@ -164,7 +167,7 @@ def vibe_runs(since: date, autopilot, vibe_run, vibe_usage) -> list:
         key, step = folder.parent.parent.name, folder.name
         exit_data, claude = read_optional(folder / "exit.json"), read_optional(folder / "claude.json")
         number = int(step.split("-")[0]) if step[:2].isdigit() else 0
-        # answers-{n}.md holds the answers that run n resumes with (autopilot.py), so run n - 1 asked the questions
+        # answers-{n}.md holds the answers that run n resumes with (autopilot_body.py), so run n - 1 asked the questions
         run = {"key": key, "step": step, "phase": re.sub(r"^\d+-|\d+$", "", step), "denied": [], "subagents": 0,
                "questions": (folder.parent / f"answers-{number + 1}.md").is_file(),
                "answers": (folder.parent / f"answers-{number}.md").is_file()}
@@ -308,10 +311,10 @@ def claude_chats(since: date, autopilot) -> list:
                 words = text.split(maxsplit=4)
                 chat["ended"] = f"READY {words[4].split()[0]}" if kind == "READY" and len(words) > 4 else \
                     f"STOPPED: {words[4] if len(words) > 4 else ''}"
-        elif (row := autopilot.COST_LINE.match(f"{when:%Y-%m-%d %H:%M:%S} {text}")) and row.group(3) in root_of:
-            chat = chats[root_of[row.group(3)]]
-            chat.update(usd=float(row.group(6)), models=" ".join(n for n, _ in autopilot.COST_MODEL.findall(row.group(7) or "")),
-                        findings=row.group(12))
+        elif (row := autopilot.COST_LINE.match(f"{when:%Y-%m-%d %H:%M:%S} {text}")) and row["chat"] in root_of:
+            chat = chats[root_of[row["chat"]]]
+            chat.update(usd=float(row["usd"]), models=" ".join(n for n, _ in autopilot.COST_MODEL.findall(row["models"] or "")),
+                        findings=row["findings"])
     for chat in chats.values():
         chat["project"], chat["feature"] = autopilot.project_of(chat["key"])
     return sorted(chats.values(), key=lambda c: c["start"])
@@ -389,8 +392,8 @@ def main() -> None:
         chat = read_chat(folder)
         if chat["meta"].get("parent_session_id"):
             continue
-        prompts += chat["prompts"]
-        unknown += chat["unknown"]
+        prompts += sum(local_day(created) >= since for created in chat["prompts"])
+        unknown += sum(created is None or local_day(created) >= since for created in chat["unknown"])
         typed = sorted((created, text) for created, text in chat["typed"] if local_day(created) >= since)
         if typed:
             chats.append((typed[0][0], chat, typed))
@@ -409,7 +412,7 @@ def main() -> None:
         print()
         total += len(typed)
     left_out = (f"; left out: {prompts} prompt{'' if prompts == 1 else 's'} of a `vibe -p` run" if prompts else "") \
-        + (f"; {unknown} message{'' if unknown == 1 else 's'} with an unknown id kind (format changed?)" if unknown else "")
+        + (f"; {unknown} message{'' if unknown == 1 else 's'} with an unknown id kind or no time (format changed?)" if unknown else "")
     runs, stage_chats = print_autopilot(since)
     print(f"{total} messages in {len(chats)} Vibe chats since {since.isoformat()}{left_out}; {runs} RS Autopilot Vibe runs "
           f"and {stage_chats} Claude stage chats", file=sys.stderr)

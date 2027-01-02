@@ -12,7 +12,7 @@ Turns a compaction into a planned handover. One script, three modes:
             summary names as read on demand. A /rs:autopilot chat
             first reads its command again, because only the command's first 5,000 tokens come back
             (docs: skills), and runs `autopilot.py status`.
-  size      PostToolUse. Once the chat reaches the warning point (`WARN_TOKENS`, in a Sonnet chat
+  size      PostToolBatch. Once the chat reaches the warning point (`WARN_TOKENS`, in a Sonnet chat
             `SONNET_WARN_TOKENS`), tells it once to write its handover into the note. No hook input carries the
             context size, so it reads the last request's usage from the transcript (check-fork-size.py uses the
             same last_context). Skips subagents.
@@ -60,7 +60,7 @@ HANDOVER = """Write the summary as a handover, so the work can go on from it alo
 - Rule files read on demand (in RS.AI's `context/` or `me/`): their paths, to read again before work they cover.
 - Answers from the user not yet passed on (such as one for `autopilot.py answer`), word for word.
 - What still runs: background tasks, subagents, local apps with their PID.
-- In a `/rs:autopilot` chat: the repos it works in, what the user forbids it to merge or holds back, the RS.AI PRs it offered to merge, what it did already that goes once per chat (Seen nearby, the maintenance pass, the health check, the top 5), and the parts of its command it was using (files in `scripts/autopilot/chat/`).
+- In a `/rs:autopilot` chat: the repos it works in, what the user forbids it to merge or holds back, the RS.AI PRs it offered to merge, what it did already that goes once per chat (Seen nearby, the maintenance pass, the health check, the top 5), what it kept for the user's next message, and the parts of its command it was using (files in `scripts/autopilot/chat/`).
 Then follow the user's own compact instructions:
 """
 
@@ -239,9 +239,10 @@ def main() -> int:
     elif mode == "reorient":
         context("SessionStart", SUBAGENT_REORIENT if from_subagent(raw) else reorient())
     elif mode == "size":
-        text = size_warning(json.loads(raw))
+        data = json.loads(raw)  # after a batch of tool calls it holds every result, so it can be big
+        text = size_warning(data)
         if text:
-            context("PostToolUse", text)
+            context(data["hook_event_name"], text)
     else:
         print(f"compaction.py: unknown mode {mode!r}; use summary, reorient or size.", file=sys.stderr)
     return 0

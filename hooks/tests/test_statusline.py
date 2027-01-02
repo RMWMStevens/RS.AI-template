@@ -1,5 +1,7 @@
 """Tests for scripts/statusline.py, run as Claude Code runs it: JSON on stdin, one line out."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -43,7 +45,7 @@ def warm() -> dict:
 
 
 def shown(tokens, colour="", cold=False) -> str:
-    return f"{colour}{tokens // 1000}K context{', cache gone' if cold else ''}{RESET if colour else ''}"
+    return f"{colour}{tokens // 1000}K context{', no cache' if cold else ''}{RESET if colour else ''}"
 
 
 SIZE_1K, SIZE_112K = shown(1000), shown(112_000)

@@ -10,7 +10,7 @@ PR: $ARGUMENTS
 With no number, take the current branch's PR (`gh pr view --json number`). Never post anything to GitHub.
 
 1. **Read everything.**
-   - Conversation: `gh pr view {n} --comments`
+   - Conversation: `gh api --paginate repos/{owner}/{repo}/issues/{n}/comments` (unlike `gh pr view --comments`, this also works on an old `gh`)
    - Line comments: `gh api --paginate repos/{owner}/{repo}/pulls/{n}/comments`
    - Review summaries: `gh api --paginate repos/{owner}/{repo}/pulls/{n}/reviews`
    - Resolved state, which only GraphQL gives (`--paginate` needs the name `$endCursor`):

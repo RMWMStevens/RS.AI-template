@@ -33,21 +33,21 @@
 
 ## 2. Plan
 
-- Plan in auto mode or plan mode and write the plan into the note. Vibe has no plan mode: plan before any change.
-- In auto mode, and in every Vibe chat, stop after you write the plan. Touch no code, settings or server until I say go.
+- The plan goes into the note first, before anything changes. Vibe has no plan mode, and the same order holds there.
+- With the plan written, carry on and build it: work I asked for needs no second go from me.
+- Two cases end at the plan: I asked for a plan and nothing more, or the idea is new. Code, settings and servers then stay as they are until I say go.
+- This step plans one feature. Use `/rs:plan` for a whole project idea before any code (Claude Code).
 - Before you write a plan, read `context/plan.md` (in the RS.AI folder): what a plan contains and how to read code for it.
 
 ## 3. Build
 
-- One branch per piece of work. Parallel work uses a worktree at `{folder of the repo}/( local )/worktrees/{repo name}/{slug}`.
+- One branch per piece of work. Parallel work uses a worktree at `{parent folder of the checkout}/( local )/worktrees/{repo name}/{slug}`: beside the checkout, never inside it.
   - Quote the path (spaces and brackets).
   - Give `git -C "{repo}" worktree add` an absolute path: relative ones resolve against the repo.
 - Build what the plan says. If the plan proves wrong, stop and tell me; no silent fixes.
 - Call out signature changes, new dependencies and new patterns.
 - Before you commit a change to behaviour or settings, search README and docs for the changed name and update them in that commit.
-- Only synthetic data in tests and seed data.
-- Destructive operations: write the failure test first.
-- Commit messages: use `#n` only for the commit's own issue (GitHub lists the commit on it; `fixes #n` closes it on the default branch). Refer to other issues without `#`, like `issue 12`.
+- Commit messages: use `#n` only for the commit's own issue (GitHub lists the commit on it; `fixes #n` closes it on the default branch). Refer to other issues without `#`, with their title (`issue 12, Retry failed uploads`).
 
 ## 4. Verify
 
@@ -72,6 +72,7 @@
 
 - Record the PID of any local app you start.
 - Stop it and its whole process tree by PID (Git Bash: `MSYS_NO_PATHCONV=1 taskkill /PID {pid} /T /F`). Never by image name (such as all `dotnet.exe`): that kills other chats' runs.
+- On Linux, start it with `setsid sh -c 'echo $$; exec {command}'` and stop the whole tree with `kill -- -{number}`.
 - Then confirm its URL no longer answers, so a later run does not hit an old leftover.
 
 **Secrets**
@@ -79,7 +80,7 @@
 - No secrets on command lines: other software can read and log them. Pipe them:
 
 ```bash
-{ printf 'Authorization: Bearer '; gh auth token; } | curl -sS -H @- https://api.github.com/user
+{ printf 'Authorization: Bearer '; tool get-token; } | curl -sS -H @- https://api.github.com/user
 ```
 
 - Never use command substitution inside `-H`, or pass a `$TOKEN` variable as an argument.
@@ -96,7 +97,6 @@
 
 - All change reviews go through `/rs:review` (Vibe: follow `commands/review.md` in the RS.AI folder).
 - Its Rounds section sets the number of rounds, the model, what gets fixed and what the note records.
-- For changed screens, the reviewer also gets the mockup and built pictures.
 
 ## 6. Pull request
 

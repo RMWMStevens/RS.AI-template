@@ -1,5 +1,11 @@
 """Runs hooks/check-destructive-git.py the way Claude Code starts it, against a throwaway repo with a local remote. The
-tables of kill-by-name commands call the hook's check in this process; a few cases still run the hook end to end."""
+tables of kill-by-name commands call the hook's check in this process; a few cases still run the hook end to end.
+
+Each command here is only text that the hook reads: no test runs one, in a shell or any other way. Never run one by hand either,
+also not to compare (docs/guards.md). A path in one is relative or in the temp folder of its test, and `hook` refuses the user folder.
+The word that deletes carries the mark of own_home.py, taken off just before the hook gets the text."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -9,9 +15,11 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from git_fixture import remove_tree, turn_off_git_maintenance  # noqa: E402
+from git_fixture import copy_repos, remove_tree, turn_off_git_maintenance  # noqa: E402
+from own_home import unmarked  # noqa: E402
 
 turn_off_git_maintenance()
 HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "check-destructive-git.py")
@@ -34,26 +42,35 @@ def bash_path(path):
 def run_hook(command, tool, home, cwd=None):
     """Runs the hook as Claude Code does. Returns (exit code, stderr)."""
     env = dict(os.environ, HOME=home, USERPROFILE=home)  # the removal log goes to the temp folder
-    payload = json.dumps({"tool_name": tool, "tool_input": {"command": command}, "cwd": cwd})
+    payload = json.dumps({"tool_name": tool, "tool_input": {"command": unmarked(command)}, "cwd": cwd})
     r = subprocess.run([sys.executable, "-I", HOOK], input=payload, capture_output=True, text=True, env=env)
     return r.returncode, r.stderr
 
 
 class DestructiveGitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """The repo and its origin, built once: each test gets a copy."""
+        cls.template = tempfile.mkdtemp(prefix="rs-git-guard-template-")
+        cls.addClassCleanup(remove_tree, cls.template)
+        origin, repo = os.path.join(cls.template, "origin.git"), os.path.join(cls.template, "repo")
+        git("init", "--bare", "-b", "main", origin)
+        git("init", "-b", "main", repo)
+        git("commit", "--allow-empty", "-m", "first", cwd=repo)
+        git("remote", "add", "origin", origin, cwd=repo)
+        git("push", "-u", "origin", "main", cwd=repo)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="rs-git-guard-test-")
         self.repo = os.path.join(self.tmp, "repo").replace("\\", "/")
-        git("init", "--bare", "-b", "main", os.path.join(self.tmp, "origin.git"))
-        git("init", "-b", "main", self.repo)
-        git("commit", "--allow-empty", "-m", "first", cwd=self.repo)
-        git("remote", "add", "origin", os.path.join(self.tmp, "origin.git"), cwd=self.repo)
-        git("push", "-u", "origin", "main", cwd=self.repo)
+        copy_repos(self.template, self.tmp)
 
     def tearDown(self):
         subprocess.run(["git", "-C", self.repo, "worktree", "prune"], capture_output=True)
         remove_tree(self.tmp)
 
     def hook(self, command, tool="Bash", cwd=None):
+        self.assertNotRegex(command, r"(?i)~[/\\]|\$\{?(?:env:)?(?:HOME|USERPROFILE)\b", "a test names no real user folder")
         code, self.stderr = run_hook(command, tool, self.tmp, cwd)
         return code
 
@@ -111,6 +128,22 @@ class DestructiveGitTests(unittest.TestCase):
         git("merge", "--no-edit", "main", cwd=path)  # a merge can hold a conflict solved by hand
         self.assertEqual(self.hook(remove), 2)
         self.assertIn("Merge branch", self.stderr)
+
+    def test_the_default_branch_keeps_nothing_by_its_own_name(self):
+        git("commit", "--allow-empty", "-m", "not pushed", cwd=self.repo)
+        git("switch", "-c", "other", cwd=self.repo)
+        self.assertEqual(self.hook(f'git -C "{self.repo}" branch -D main'), 2)
+        self.assertIn("not pushed", self.stderr)
+        git("push", "origin", "main", cwd=self.repo)
+        self.assertEqual(self.hook(f'git -C "{self.repo}" branch -D main'), 0)
+
+    def test_text_typed_into_a_running_shell_names_its_repo(self):
+        self.worktree("typed", extra_commit=False)
+        for command, code in (("git branch -D typed", 2), (f'git -C "{self.repo}" branch -D typed', 0)):
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo, "typed": True})
+            r = subprocess.run([sys.executable, "-I", HOOK], input=payload, capture_output=True, text=True,
+                               env=dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp))
+            self.assertEqual(r.returncode, code, r.stderr)
 
     def test_the_same_change_with_other_indentation_is_only_here(self):
         path = self.worktree("indented", extra_commit=False)
@@ -332,6 +365,362 @@ class DestructiveGitTests(unittest.TestCase):
         self.assertEqual(self.hook("cd repo && git worktree remove by-name-unpushed", cwd=self.tmp), 2)
         self.assertIn("exists on no remote", self.stderr)
 
+    def outside_temp(self):
+        """Makes the hook take another folder for the temp folder, so the repos of this test are no throwaway ones."""
+        os.makedirs(os.path.join(self.tmp, "real-temp"))
+        return patch.dict(os.environ, {name: os.path.join(self.tmp, "real-temp") for name in ("TEMP", "TMP", "TMPDIR")})
+
+    def test_a_deleted_folder_with_work_in_it_is_blocked_and_one_without_may_go(self):
+        os.makedirs(os.path.join(self.tmp, "trees"))
+        clean, unpushed, unsaved = (self.worktree(f"trees/{name}", extra_commit=name == "unpushed") for name in ("clean", "unpushed", "unsaved"))
+        self.dirty(unsaved)
+        trees = os.path.dirname(clean)
+        with self.outside_temp():
+            for command, tool in ((f'DELETE-rm -rf "{unsaved}"', "Bash"), (f"DELETE-rm -r -f {bash_path(unpushed)}/", "Bash"),
+                                  (f"DELETE-rm -rf {trees}", "Bash"), (f"cd {trees} && DELETE-rm -rf uns*", "Bash"), (f"cd {unsaved}; DELETE-rm -rf ./*", "Bash"),
+                                  (f'W={trees}; for n in clean unsaved; do DELETE-rm -rf "$W/$n"; done', "Bash"),
+                                  (f"DELETE-Remove-Item -Recurse -Force '{unsaved}'", "PowerShell"),
+                                  (f'$w = "{unpushed}"; DELETE-Remove-Item -LiteralPath $w -Recurse', "PowerShell"),
+                                  (f'cmd /c "DELETE-rmdir /s /q {unsaved}"'.replace("/trees/", "\\trees\\"), "PowerShell"),
+                                  (f'cmd /c "DELETE-rmdir /s/q {unsaved}"', "PowerShell"),
+                                  (f"DELETE-Remove-Item -Recurse '{unsaved}' -WarningAction SilentlyContinue", "PowerShell"),
+                                  (f"DELETE-Remove-Item -Recurse -InformationAction Ignore '{unsaved}'", "PowerShell"),
+                                  (f"python -c \"import shutil; shutil.DELETE-rmtree('{unsaved}')\"", "Bash")):
+                with self.subTest(command=command):
+                    self.assertEqual(self.hook(command, tool), 2)
+                    self.assertRegex(self.stderr, "only-here.txt|only here")
+            os.makedirs(os.path.join(unsaved, "node_modules", "x"))
+            for command, tool in ((f'DELETE-rm -rf "{clean}"', "Bash"), (f"DELETE-rm -rf {unsaved}/node_modules", "Bash"),
+                                  (f"cd {trees}; DELETE-rm -rf cl*", "Bash"),
+                                  (f"cd {unsaved} && DELETE-rm -rf node_modules/*", "Bash"), ('DELETE-rm -rf "./$UNKNOWN_FOLDER/x"', "Bash"),
+                                  (f"echo 'DELETE-rm -rf {unsaved}'", "Bash"), (f"DELETE-rm {unsaved}/x.log", "Bash"),
+                                  (f"DELETE-rm -rf {trees}/gone", "Bash"),
+                                  (f"DELETE-Remove-Item -Recurse -Force '{clean}'", "PowerShell"), (f'cmd /c "DELETE-rmdir /q {unsaved}"', "PowerShell"),
+                                  (f"DELETE-Remove-Item -Recurse '{unsaved}' -Include *.pyc", "PowerShell"),
+                                  (f"DELETE-Remove-Item -Recurse '{unsaved}' -WhatIf", "PowerShell"),
+                                  (f"DELETE-Remove-Item -Recurse '{unsaved}' -wi", "PowerShell"),
+                                  (f"python -c \"print('shutil.DELETE-rmtree(\\'{unsaved}\\')')\"", "Bash")):
+                with self.subTest(command=command):
+                    self.assertEqual(self.hook(command, tool), 0, self.stderr)
+
+    def test_a_deleted_clone_is_blocked_for_a_commit_of_any_branch_or_a_stash_that_no_remote_has(self):
+        clone = os.path.join(self.tmp, "clone").replace("\\", "/")
+        git("clone", os.path.join(self.tmp, "origin.git"), clone)
+        with self.outside_temp():
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 0, self.stderr)
+            git("branch", "merged", cwd=clone)
+            git("commit", "--allow-empty", "-m", "only here", cwd=clone)  # on main itself: the clone's own main goes too
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertIn("only here", self.stderr)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}/.git"), 2)
+            git("push", cwd=clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 0, self.stderr)
+            self.commit_file(clone, "a.txt", "a file")
+            git("push", cwd=clone)
+            with open(os.path.join(clone, "a.txt"), "a", encoding="utf-8") as f:
+                f.write("more\n")
+            git("stash", cwd=clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertIn("refs/stash", self.stderr)
+            started = os.path.join(self.tmp, "started").replace("\\", "/")
+            git("init", started)
+            self.dirty(started)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {started}"), 0, self.stderr)  # no commit yet: a plain folder
+
+    def test_a_clone_that_holds_only_what_it_fetched_may_go(self):
+        """Such a clone has no remote refs: one at a tag, a mirror, a submodule at a tag."""
+        self.commit_file(self.repo, "a.txt", "released")
+        git("tag", "v1", cwd=self.repo)
+        git("push", "origin", "v1", cwd=self.repo)  # the commit is on no remote branch
+        origin = "file://" + ("" if self.tmp.startswith("/") else "/") + os.path.join(self.tmp, "origin.git").replace("\\", "/")
+        build, at_tag, by_hand, mirror, parent = (os.path.join(self.tmp, *p).replace("\\", "/") for p in (
+            ("build",), ("build", "_deps", "lib"), ("by-hand",), ("mirror.git",), ("parent",)))
+        git("clone", "--depth", "1", "--branch", "v1", origin, at_tag)
+        git("init", by_hand)
+        git("fetch", "--depth", "1", origin, "v1", cwd=by_hand)
+        git("checkout", "FETCH_HEAD", cwd=by_hand)
+        git("clone", "--mirror", origin, mirror)
+        git("clone", self.repo, parent)
+        git("-c", "protocol.file.allow=always", "submodule", "add", origin, "sub", cwd=parent)
+        git("checkout", "v1", cwd=f"{parent}/sub")
+        git("commit", "-am", "add a submodule", cwd=parent)
+        git("push", "origin", "HEAD:refs/heads/parent", cwd=parent)
+        git("update-ref", "-d", "refs/tags/v1", cwd=os.path.join(self.tmp, "origin.git"))  # so origin does not tell either
+        folders = (at_tag, build, by_hand, mirror, f"{parent}/sub", parent)
+        with self.outside_temp():
+            for folder in folders:
+                with self.subTest(folder=folder):
+                    self.assertEqual(self.hook(f"DELETE-rm -rf {folder}"), 0, self.stderr)
+            for work in (at_tag, by_hand, f"{parent}/sub"):  # a tag on it does not make it a commit of someone else
+                git("commit", "--allow-empty", "-m", "only here", cwd=work)
+                git("tag", "mine", cwd=work)
+            tree = os.path.join(self.tmp, "mirror-tree")
+            git("worktree", "add", "-b", "work", tree, "main", cwd=mirror)
+            git("commit", "--allow-empty", "-m", "only here", cwd=tree)
+            for folder in folders:
+                with self.subTest(work_in=folder):
+                    self.assertEqual(self.hook(f"DELETE-rm -rf {folder}"), 2)
+                    self.assertIn("no remote ref contains the tip", self.stderr)
+            git("checkout", "-b", "aside", cwd=f"{parent}/sub")
+            git("checkout", "main", cwd=f"{parent}/sub")
+            self.assertEqual(self.hook(f"DELETE-rm -rf {parent}"), 2)  # the other branches of a submodule go with the clone around it
+            os.remove(os.path.join(at_tag, ".git", "logs", "HEAD"))
+            self.assertEqual(self.hook(f"DELETE-rm -rf {at_tag}"), 2)  # without the log nothing says where the commit came from
+
+    def test_a_block_for_a_whole_clone_names_ways_out_that_work(self):
+        clone, plain = (os.path.join(self.tmp, name).replace("\\", "/") for name in ("clone", "plain"))
+        git("clone", os.path.join(self.tmp, "origin.git"), clone)
+        self.commit_file(clone, "a.txt", "only here")
+        git("init", "-b", "main", plain)
+        git("commit", "--allow-empty", "-m", "only here", cwd=plain)
+        with self.outside_temp():
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertNotIn("Recover with", self.stderr)
+            self.assertNotIn("stash", self.stderr)
+            self.assertIn("ask the user to delete the folder", self.stderr)
+            self.assertIn("lets no command delete a whole repo", self.stderr)
+            git("push", "origin", "main", cwd=clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 0, self.stderr)
+            self.dirty(clone, "a.txt")
+            self.dirty(clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertIn(f"{os.path.normpath(clone)}: the delete of this folder", self.stderr)
+            self.assertIn("A stash is no way out", self.stderr)
+            git("stash", "-u", cwd=clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertIn("git stash pop", self.stderr)
+            git("stash", "drop", cwd=clone)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 0, self.stderr)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {plain}"), 2)
+            self.assertIn("git remote add origin", self.stderr)
+            git("remote", "add", "origin", os.path.join(self.tmp, "origin.git"), cwd=plain)
+            git("push", "origin", "main:refs/heads/plain", cwd=plain)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {plain}"), 0, self.stderr)
+            self.commit_file(clone, "b.txt", "not pushed")
+            with open(os.path.join(clone, ".git", "refs", "heads", "broken"), "w", encoding="utf-8") as f:
+                f.write("1" * 40 + "\n")  # `git rev-list` fails on it
+            self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2)
+            self.assertIn("branch : main", self.stderr)
+            path, other = self.worktree("tree", extra_commit=True), self.worktree("other", extra_commit=False)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}"), 2)
+            self.assertIn("Recover with", self.stderr)
+            self.dirty(path)
+            self.dirty(other)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}; git -C {self.repo} worktree remove --force {other}"), 2)
+            self.assertIn(f"{os.path.normpath(path)}: the delete of this folder", self.stderr)
+            self.assertIn(f"{os.path.normpath(other)}: `git worktree remove --force`", self.stderr)
+
+    def test_a_broken_git_folder_in_a_worktree_is_not_the_worktree(self):
+        path = self.worktree("tree", extra_commit=True)
+        self.dirty(path)
+        os.makedirs(os.path.join(path, "fixture", ".git"))
+        with self.outside_temp():
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}/fixture"), 0, self.stderr)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}"), 2)
+
+    def unpushed_clone(self, name, bare=False):
+        """A clone with one commit that origin does not have, and its git folder."""
+        clone = os.path.join(self.tmp, name).replace("\\", "/")
+        git("clone", os.path.join(self.tmp, "origin.git"), clone)
+        self.commit_file(clone, "a.txt", "not pushed")
+        if bare:
+            git("clone", "--bare", clone, clone + ".git")
+            git("remote", "set-url", "origin", os.path.join(self.tmp, "origin.git"), cwd=clone + ".git")
+            return clone + ".git", clone + ".git"
+        return clone, f"{clone}/.git"
+
+    def put(self, path, text):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_a_folder_delete_is_blocked_when_git_cannot_read_a_repo_that_holds_objects(self):
+        def head(text):
+            return lambda store: self.put(f"{store}/HEAD", text)
+
+        breaks = {"no-head": lambda store: os.remove(f"{store}/HEAD"), "empty-head": head(""), "garbage-head": head("garbage\n"),
+                  "no-refs": lambda store: remove_tree(f"{store}/refs"),
+                  "config": lambda store: self.put(f"{store}/config", "[core\n"),
+                  "format": lambda store: self.put(f"{store}/config", "[core]\n\trepositoryformatversion = 99\n"),
+                  "packed-refs": lambda store: self.put(f"{store}/packed-refs", "garbage\n")}
+        with self.outside_temp():
+            for name, harm in breaks.items():
+                for bare in (False, True):
+                    # git takes a bare repo without `refs` for a plain folder, and this check does the same without `HEAD`
+                    if bare and name == "no-head":
+                        continue
+                    with self.subTest(broken=name, bare=bare):
+                        repo, store = self.unpushed_clone(f"{name}-{bare}", bare)
+                        harm(store)
+                        self.assertEqual(self.hook(f"DELETE-rm -rf {repo}"), 2, self.stderr)
+                        self.assertIn("git cannot read it", self.stderr)
+
+    def test_a_folder_delete_is_blocked_when_git_or_its_status_fails(self):
+        clone = os.path.join(self.tmp, "clone").replace("\\", "/")
+        git("clone", os.path.join(self.tmp, "origin.git"), clone)
+        empty = os.path.join(self.tmp, "no-programs")
+        os.makedirs(empty)
+        with self.outside_temp():
+            delete = f"DELETE-rm -rf {clone}"
+            self.assertEqual(self.hook(delete), 0, self.stderr)
+            # An invalid config count makes every git call fail, on each platform.
+            for name, value in (("GIT_CONFIG_COUNT", "invalid"), ("PATH", empty)):
+                with self.subTest(env=name), patch.dict(os.environ, {name: value}):
+                    self.assertEqual(self.hook(delete), 2, self.stderr)
+            self.put(f"{clone}/.git/index", "garbage")  # all is pushed, and `git status` cannot say what else is here
+            self.dirty(clone)
+            self.assertEqual(self.hook(delete), 2, self.stderr)
+            self.assertIn("git status cannot be read", self.stderr)
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "needs a folder this user cannot list")
+    def test_a_folder_delete_is_blocked_when_the_objects_cannot_be_listed(self):
+        with self.outside_temp():
+            for name, closed in (("git-folder", ".git"), ("objects", ".git/objects")):
+                with self.subTest(closed=closed):
+                    clone, _ = self.unpushed_clone(name)
+                    os.chmod(f"{clone}/{closed}", 0)
+                    try:
+                        self.assertEqual(self.hook(f"DELETE-rm -rf {clone}"), 2, self.stderr)
+                    finally:
+                        os.chmod(f"{clone}/{closed}", 0o700)
+
+    def test_a_folder_delete_may_go_when_a_broken_git_folder_holds_no_objects(self):
+        with self.outside_temp():
+            empty, no_objects, nowhere, unborn = (os.path.join(self.tmp, n).replace("\\", "/")
+                                                  for n in ("empty", "no-objects", "nowhere", "unborn"))
+            for folder in (f"{empty}/.git", f"{no_objects}/.git/refs", nowhere):
+                os.makedirs(folder)
+            self.put(f"{no_objects}/.git/HEAD", "ref: refs/heads/main\n")
+            self.put(f"{nowhere}/.git", f"gitdir: {self.tmp}/gone\n")
+            git("init", unborn)
+            self.put(f"{unborn}/.git/HEAD", "garbage\n")
+            tree = self.worktree("removed", extra_commit=False)
+            remove_tree(os.path.join(self.repo, ".git", "worktrees", "removed"))
+            for folder in (empty, no_objects, nowhere, unborn, tree):
+                with self.subTest(folder=folder):
+                    self.assertEqual(self.hook(f"DELETE-rm -rf {folder}"), 0, self.stderr)
+
+    def test_a_worktree_of_a_repo_that_git_cannot_read_is_blocked(self):
+        tree = self.worktree("real-temp-tree", extra_commit=False)
+        self.put(f"{self.repo}/.git/config", "[core\n")
+        with self.outside_temp():
+            self.assertEqual(self.hook(f"DELETE-rm -rf {tree}"), 2, self.stderr)
+
+    def test_a_command_that_the_second_reader_fails_on_is_not_blocked_for_that(self):
+        self.worktree("unpushed", extra_commit=True)
+        broken = "def fail(*_):\n    raise IndexError('made up')\nmodule.Followed.learn = fail\n"
+        start = (f"import importlib.util, sys\nspec = importlib.util.spec_from_file_location('x', {HOOK!r})\n"
+                 f"module = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(module)\n{broken}module.main()\n")
+        env = dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp)
+        for command, code in (("DELETE-rm -f a.log", 0), ("DELETE-rm -f a.log; git branch -D unpushed", 2), ("DELETE-rm -f a.log; pkill app", 2)):
+            with self.subTest(command=command):
+                r = subprocess.run([sys.executable, "-c", start], capture_output=True, text=True, env=env,
+                                   input=json.dumps({"tool_name": "Bash", "tool_input": {"command": unmarked(command)}, "cwd": self.repo}))
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual("made up" in r.stderr, "pkill" not in command)  # that check comes first
+        with open(os.path.join(self.tmp, ".claude", "logs", "git-removals.log"), encoding="utf-8") as f:
+            self.assertIn("unread", f.read())
+
+    def test_a_script_that_is_run_many_times_is_read_once(self):
+        itself = os.path.join(self.tmp, "itself.sh").replace("\\", "/")
+        with open(itself, "w", encoding="utf-8") as f:
+            f.write(f"bash {itself}\n" * 5 + unmarked("DELETE-rm -f a.log\n"))
+        started = time.monotonic()
+        self.assertEqual(self.hook(f"bash {itself}", cwd=self.repo), 0, self.stderr)
+        self.assertLess(time.monotonic() - started, 5)  # 12 s when each run is read again
+
+    def test_the_old_text_of_a_script_that_the_command_writes_first_does_not_count(self):
+        self.worktree("unpushed", extra_commit=True)
+        script = os.path.join(self.tmp, "clean.sh").replace("\\", "/")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("git branch -D unpushed\n")
+        for command in (f"bash {script}", f"cp {script} other.sh; bash {script}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command, cwd=self.repo), 2)
+        for command in (f"cat > {script} <<'EOF'\necho done\nEOF\nbash {script}", f"sed -i 's/branch -D/log/' {script} && bash {script}",
+                        f"S={script}; cat > \"$S\" <<'EOF'\necho done\nEOF\nbash \"$S\"",
+                        f"cp other.sh {script}; bash {script}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command, cwd=self.repo), 0, self.stderr)
+
+    def test_what_runs_in_a_folder_that_the_command_makes_first_is_not_read_from_the_start_folder(self):
+        self.worktree("unpushed", extra_commit=True)
+        with open(os.path.join(self.repo, "clean.sh"), "w", encoding="utf-8") as f:
+            f.write("git branch -D unpushed\n")
+        self.assertEqual(self.hook("./clean.sh", cwd=self.repo), 2)
+        for command in ("mkdir -p x && cd x && ./clean.sh", "D=x; mkdir $D && cd $D && ./clean.sh",
+                        "mkdir x && bash -c 'cd x && ./clean.sh'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command, cwd=self.repo), 0, self.stderr)
+        self.dirty(self.repo)
+        script = os.path.join(self.tmp, "build.sh").replace("\\", "/")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(unmarked("mkdir -p out && cd out && DELETE-rm -rf *\n"))
+        with self.outside_temp():
+            self.assertEqual(self.hook(f"bash {script}", cwd=self.repo), 0, self.stderr)
+
+    def test_a_loop_that_counts_is_read(self):
+        path = self.worktree("tree", extra_commit=True)
+        with self.outside_temp():
+            for command, code in (("for ((i=0; i<3; i++)); do DELETE-rm -f x$i.log; done", 0),
+                                  (f"for ((i=0; i<3; i++)); do DELETE-rm -rf {path}; done", 2), ('X=" "; $X | bash x.sh; DELETE-rm -f y', 0)):
+                with self.subTest(command=command):
+                    self.assertEqual(self.hook(command, cwd=self.repo), code, self.stderr)
+                    self.assertNotIn("could not read", self.stderr)
+
+    def test_a_repo_in_the_temp_folder_may_go_but_not_a_worktree_there_of_a_repo_elsewhere(self):
+        self.dirty(self.repo)
+        self.assertEqual(self.hook(f"DELETE-rm -rf {self.repo}"), 0, self.stderr)  # this test's own folder is in the temp folder
+        with self.outside_temp():
+            path = self.worktree("real-temp/tree", extra_commit=False)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}"), 0, self.stderr)
+            self.dirty(path)
+            self.assertEqual(self.hook(f"DELETE-rm -rf {path}"), 2)
+
+    def test_a_delete_of_a_branch_written_another_way_is_checked_too(self):
+        self.worktree("unpushed", extra_commit=True)
+        self.worktree("merged", extra_commit=False)
+        scripts = {}
+        for name in ("unpushed", "merged"):
+            for kind in ("sh", "ps1"):
+                scripts[name, kind] = os.path.join(self.tmp, f"{name}.{kind}").replace("\\", "/")
+                with open(scripts[name, kind], "w", encoding="utf-8") as f:
+                    f.write(f"cd {self.repo}\ngit branch -D {name}\n")
+        forms = (("git {branch,-D,NAME}", "Bash"), ("git $(echo branch) -D NAME", "Bash"), ("A=branch; git $A -D NAME", "Bash"),
+                 ("git update-ref -d refs/heads/NAME", "Bash"), ("git update-ref -m clean -d refs/heads/NAME", "Bash"),
+                 ("git -c alias.branch=log branch -D NAME", "Bash"), ("git -c alias.z='branch -D' z NAME", "Bash"),
+                 ("git config alias.z 'branch -D' && git z NAME", "Bash"), ("alias z='git branch -D'\nz NAME", "Bash"),
+                 ("python -c \"import subprocess; subprocess.run(['git', 'branch', '-D', 'NAME'])\"", "Bash"),
+                 ("python - <<'EOF'\nimport os\nos.system('git branch -D NAME')\nEOF", "Bash"),
+                 ("node -e \"require('child_process').execSync('git branch -D NAME')\"", "Bash"),
+                 ("iex ('git '+'branch -D NAME')", "PowerShell"), ("bash SCRIPT.sh", "Bash"), ("SCRIPT.sh", "Bash"),
+                 ("powershell -NoProfile -File SCRIPT.ps1", "Bash"), ("& SCRIPT.ps1", "PowerShell"))
+        for form, tool in forms:
+            for name, code in (("unpushed", 2), ("merged", 0)):
+                command = form.replace("SCRIPT.sh", scripts[name, "sh"]).replace("SCRIPT.ps1", scripts[name, "ps1"]).replace("NAME", name)
+                with self.subTest(command=command):
+                    self.assertEqual(self.hook(command, tool, cwd=self.repo), code, self.stderr)
+
+    def test_what_a_script_only_knows_when_it_runs_and_a_text_that_nothing_runs_go(self):
+        self.worktree("unpushed", extra_commit=True)
+        script = os.path.join(self.tmp, "clean.sh").replace("\\", "/")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write('cd "$1"\ngit branch -D unpushed\ngit branch -D "$2"\ngit worktree remove --force "$3"\n')
+        plain = os.path.join(self.tmp, "plain.sh").replace("\\", "/")
+        with open(plain, "w", encoding="utf-8") as f:
+            f.write("git branch -D unpushed\n")
+        self.assertEqual(self.hook(f"bash -e {plain} -n", cwd=self.repo), 2)  # that `-n` is for the script
+        for option in ("-login", "-noprofile", "-norc", "-noediting"):  # one dash, and bash runs the text
+            with self.subTest(option=option):
+                self.assertEqual(self.hook(f"bash {option} -c 'git branch -D unpushed'", cwd=self.repo), 2)
+                self.assertEqual(self.hook(f"bash {option} {plain}", cwd=self.repo), 2)
+        for command in (f"bash {script} a b c", f"cat {script}", f"bash -n {plain}", f"sh -xn {plain}",
+                        "cat > c.sh <<'EOF'\ngit branch -D unpushed\nEOF\nbash -n c.sh", "git -c alias.log='branch -D' log unpushed",
+                        "git update-ref -m 'refs/heads/unpushed' -d refs/tags/x", "python -c \"print('git branch -D unpushed')\"",
+                        "python - <<'EOF'\nimport subprocess\nx = 'unpushed'\nsubprocess.run(['git', 'branch', '-D', x])\n# run('git branch -D unpushed')\nEOF",
+                        "git update-ref -d refs/tags/unpushed", "git {branch,--list,unpushed}"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command, cwd=self.repo), 0, self.stderr)
+
     def test_a_delete_in_a_folder_that_cannot_be_read_is_blocked_and_the_message_names_the_fix(self):
         for command in ('cd "$REPO" && git branch -D a', "env -C repo git branch -D a", "env --chdir repo git branch -D a", "git -C /tmp/r branch -D a" if os.name == "nt" else "cd $R; git branch -D a", "GIT_DIR=repo/.git git branch -D a",
                         "git --git-dir=repo/.git branch -D a", 'cd "$REPO" && git worktree remove ../a', 'cd "$REPO" && git branch -d a $F'):
@@ -357,10 +746,12 @@ class FoldersReachedTests(unittest.TestCase):
         remove_tree(self.tmp)
 
     def reached(self, command, tool):
-        """The folders, and `?` when there can be others."""
+        """The folders on the drive of the temp folder, and `?` when there can be others."""
         cds = []
         hook_module.parse_targets(command, powershell=tool == "PowerShell", cds=cds)
         found, known, _ = hook_module.folders_reached(self.tmp, cds)
+        # On Windows the `/d` of cmd's `cd /d a` also reads as drive D:, which the hook checks too where there is one
+        found = [f for f in found if os.path.splitdrive(f)[0] == os.path.splitdrive(self.tmp)[0]]
         return {os.path.relpath(f, self.tmp).replace("\\", "/") for f in found} - {"."} | (set() if known else {"?"})
 
     def test_every_cd_in_the_command_counts_wherever_it_stands(self):
@@ -383,11 +774,21 @@ class FoldersReachedTests(unittest.TestCase):
                 else:
                     self.assertEqual(found, folders)
 
+    def test_a_tilde_inside_a_folder_name_is_read_as_it_stands(self):
+        """The `~` inside a folder name, as in the Windows short name RUNNER~1, is a letter to the shell."""
+        os.mkdir(os.path.join(self.tmp, "RUNNER~1"))
+        for tool in ("Bash", "PowerShell"):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.reached(f"cd RUNNER~1; {self.D}", tool), {"RUNNER~1"})
+
     def test_a_cd_that_cannot_be_read_can_lead_anywhere(self):
         d = self.D
         cases = [("Bash", command) for command in (f'cd "$X" && {d}', f"cd $(git rev-parse --show-toplevel); {d}", f"cd a*; {d}", f"cd ~-; {d}",
                                                    f"while read -r r; do cd \"$r\"; {d}; done", f"echo a | xargs -I{{}} sh -c 'cd {{}}; {d}'")]
         cases += [("PowerShell", command) for command in (f"cd $x; {d}", f"cd (Join-Path a b); {d}", f"'a' | Set-Location; {d}")]
+        # a `~` after a quote, `(`, `=` or `:`
+        cases += [("Bash", f"cd \"'~-'\"; {d}"), ("Bash", f'cd "(~-"; {d}'), ("PowerShell", f"cd FileSystem::~x; {d}"),
+                  ("PowerShell", f"cd -Path=~x; {d}")]
         cases += [("Bash", f"cd /tmp; {d}")] if os.name == "nt" else []
         for tool, command in cases:
             with self.subTest(command=command, tool=tool):
@@ -406,7 +807,7 @@ class ReadRemovalTests(unittest.TestCase):
     def seen(self, command, tool):
         """The names the command deletes, `?` for one the hook cannot know."""
         return ["?" if hook_module.filled_in(kind, target, repo) else target
-                for kind, target, repo, _ in hook_module.parse_targets(command, powershell=tool == "PowerShell")]
+                for kind, target, repo, _ in hook_module.parse_targets(unmarked(command), powershell=tool == "PowerShell")]
 
     def test_a_delete_is_seen_wherever_the_shell_runs_it(self):
         d = self.DELETE
@@ -427,6 +828,7 @@ class ReadRemovalTests(unittest.TestCase):
                       f"try {{ {d} }} catch {{ }}", f"1 | ForEach-Object {{ {d} }}", f"1 | % {{ {d} }}", f"({d})", f"[void]({d})",
                       f"$said = {d}", f"$said={d}", f"[string]$said = {d}", f"$said = $({d})", f'"it is $({d})"', f"& {d}", f"function f {{ {d} }}",
                       "git branch `\n  -D x", "& 'C:\\Program Files\\Git\\cmd\\git.exe' branch -D x", f"$m = @'\ndon't\n'@\n{d}",
+                      f'$m = @"\nfirst `\nsecond\n"@\n{d}',  # a backtick at a line end of a here-string
                       f"<# don't #>\n{d}", f"Invoke-Expression 'git status; {d}; git status'", f"'{d}; ls' | iex",
                       f'powershell -NoProfile -Command "cd y; {d}; ls"')
         for tool, commands in (("Bash", bash), ("PowerShell", powershell)):
@@ -519,7 +921,7 @@ class ReadRemovalTests(unittest.TestCase):
                 f"GH='C:/x y/gh.exe'\n\"$GH\" pr create --body \"$(cat <<'EOF'\n{d}\nEOF\n)\"; \"$GH\" pr view",
                 f"GH='C:/x y/gh.exe'\ncat > n.md <<'EOF'\n{d}\nEOF\n\"$GH\" pr edit 1 --body-file n.md",
                 f"S=C:/tmp/s; cat > $S/n.md <<'EOF'\n{d}\nEOF\nbash $S/check.sh", f"PY=python; cat > n.md <<'EOF'\n{d}\nEOF\n$PY x.py n.md",
-                f"trap 'rm -f \"$T\"' EXIT; T=$(mktemp); cat > $T <<'EOF'\n{d}\nEOF")
+                f"trap 'DELETE-rm -f \"$T\"' EXIT; T=$(mktemp); cat > $T <<'EOF'\n{d}\nEOF")
         powershell = (f"git commit -m @'\nGuard: don't\n\n{d}\n'@", f"Write-Output '{d}'", f"# {d}\nls", f"<# don't\n{d}\n#>\nls",
                       f'git commit -m "say `"x; {d}`""', "foreach ($b in git branch --list) { git log -1 $b }",
                       "powershell -File x.ps1 -Text 'git branch -D $b'",
@@ -531,6 +933,38 @@ class ReadRemovalTests(unittest.TestCase):
             for command in commands:
                 with self.subTest(command=command, tool=tool):
                     self.assertEqual(self.seen(command, tool), [])
+
+
+class ReviewGrepTests(unittest.TestCase):
+    """In a headless review no `git grep` may open files in a program."""
+    STOPPED = ("git grep -Oecho x", "git grep -nOecho x", "git grep x -Oecho", "git grep -e x -O", "git grep -A 3 -Oecho x",
+               "git grep --op=echo x", "git grep --open-files-in-pager x", "git -C . grep -O x", "cd a && git grep -O x",
+               "git grep -n x | head; git grep -O y", "echo $(git grep -O x)", "git grep $opts x", "git grep -$'\\x4f'echo x",
+               "git grep {-O,x}", "git grep -n 'x", "echo x | xargs git grep -Oecho", "xargs git grep -Oecho x", "xargs git grep x",
+               "find . -exec git grep -O x {} +", "timeout 5 git grep -O x",
+               'bash -c "git grep -O x"', "eval 'git grep -Oecho x'", 'sh -c \'bash -c "git grep -O"\'',
+               "eval " * 1100 + "git grep -n TODO")  # too deep to read
+    FREE = ("git grep -n TODO", "git grep -i 'a{2,3}$'", "git grep def X-Original", "git grep -n x HEAD -- '*.py'",
+            "git log --grep=Open -O x", "xargs grep -O x", "echo git grep -O", "git show --format= -- git grep -O",
+            'bash -c "git grep -n TODO"')
+
+    def test_the_word_that_opens_a_program_is_found(self):
+        for command in self.STOPPED:
+            with self.subTest(command):
+                self.assertIsNotNone(hook_module.pager_grep(command, False))
+        for command in self.FREE:
+            with self.subTest(command):
+                self.assertIsNone(hook_module.pager_grep(command, False))
+
+    def test_the_hook_stops_it_only_in_a_review(self):
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"RS_REVIEW_RUN": "1"}):
+                code, said = run_hook("git grep -Oecho x", "Bash", home)
+                self.assertEqual((code, "open files in a program" in said), (2, True), said)
+                self.assertEqual(run_hook("git grep -n TODO", "Bash", home)[0], 0)
+            with patch.dict(os.environ):
+                os.environ.pop("RS_REVIEW_RUN", None)
+                self.assertEqual(run_hook("git grep -Oecho x", "Bash", home)[0], 0)
 
 
 class WaiterTests(unittest.TestCase):
@@ -580,6 +1014,14 @@ class WaiterTests(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", HOOK], input=payload, capture_output=True, text=True, env=dict(os.environ, HOME=home, USERPROFILE=home))
         return r.returncode, r.stdout + r.stderr
 
+    def test_a_waiter_written_another_way_is_blocked_in_the_foreground_only(self):
+        for command in ("A=x/autopilot.py; python $A wait", "python x/autopilot.py $(echo wait)", "{python,x/autopilot.py,wait}",
+                        "python -c \"import subprocess; subprocess.run(['python', 'x/autopilot.py', 'wait'])\""):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook_with(command)[0], 2)
+                self.assertEqual(self.run_hook_with(command, background=True)[0], 0)
+                self.assertEqual(self.run_hook_with(command.replace("wait", "status"))[0], 0)
+
     def test_the_hook_blocks_a_foreground_waiter_says_how_to_start_it_and_lets_the_right_call_go(self):
         code, out = self.run_hook_with(f"{self.WAIT} &")
         self.assertEqual(code, 2)
@@ -603,6 +1045,29 @@ class KillByNameTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.hook(command, tool=tool), 2)
                 self.assertIn("by its PID", self.stderr)
+
+    def test_a_kill_by_name_written_another_way_is_blocked_too(self):
+        for form, tool in (("K=pkill; $K app", "Bash"), ("$(echo pkill) app", "Bash"), ("{pkill,app}", "Bash"),
+                           ("python -c \"import os; os.system('taskkill /IM app.exe /F')\"", "Bash"),
+                           ("python - <<'EOF'\nimport subprocess\nsubprocess.run(['taskkill', '/IM', 'app.exe'])\nEOF", "Bash"),
+                           ('iex ("task"+"kill /IM app.exe")', "PowerShell")):
+            with self.subTest(command=form):
+                self.assertEqual(self.hook(form, tool), 2)
+        for form, tool in (("K=kill; $K 5", "Bash"), ("$(echo kill) 5", "Bash"), ("{kill,5}", "Bash"),
+                           ("python -c \"import os; os.system('taskkill /PID 5 /F')\"", "Bash"),
+                           ("python - <<'EOF'\nprint('taskkill /IM app.exe')\nx = \"os.system('pkill app')\"\nEOF", "Bash"),
+                           ('iex ("task"+"kill /PID 5")', "PowerShell")):
+            with self.subTest(command=form):
+                self.assertEqual(self.hook(form, tool), 0)
+
+    def test_a_kill_by_name_or_a_waiter_in_a_script_file_is_not_read(self):
+        folder = tempfile.mkdtemp(prefix="rs-kill-test-").replace("\\", "/")
+        self.addCleanup(remove_tree, folder)
+        for name, text in (("name.sh", "pkill app\n"), ("wait.sh", "python x/autopilot.py wait\n")):
+            with open(f"{folder}/{name}", "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.subTest(name=name):
+                self.assertEqual(self.hook(f"bash {folder}/{name}"), 0, self.stderr)
 
     def test_the_hook_lets_a_kill_by_pid_go(self):
         self.assertEqual(self.hook("MSYS_NO_PATHCONV=1 taskkill /PID 4242 /T /F"), 0)
@@ -805,6 +1270,16 @@ class KillByNameTests(unittest.TestCase):
             hook_module.kill_by_name(command)
             hook_module.parse_targets(command)
             self.assertLess(time.process_time() - started, 5, f"{command[:60]} …, {len(command)} characters")
+
+    def test_a_lookup_of_a_kill_by_name_may_go_but_not_a_run_of_what_it_says(self):
+        for command in ("command -v pkill", "command -V killall", "command -v pkill >/dev/null 2>&1 || echo no",
+                        "ls; command -v pkill && echo yes", "if command -v killall; then ls; fi"):
+            with self.subTest(command=command):
+                self.assertFalse(hook_module.kill_by_name(command))
+        for command in ('"$(command -v pkill)" -f node', 'x=$(command -v pkill); "$x" node', "command -v pkill | xargs -I{} {} node",
+                        "command pkill node", "command -p pkill node", "command -v pkill && pkill node", "bash -c 'command -v pkill' | sh"):
+            with self.subTest(command=command):
+                self.assertTrue(hook_module.kill_by_name(command))
 
     def test_text_that_names_a_kill_by_name_may_go(self):
         for command in ('git commit -m "Never run taskkill /IM app.exe"',

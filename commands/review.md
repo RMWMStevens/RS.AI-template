@@ -11,7 +11,7 @@ Target: $ARGUMENTS
 - `since {sha}`: only the commits after that sha on the current branch.
   - Use `{sha}...HEAD` in place of `origin/main...HEAD`. The base is `{sha}`.
   - The reviewer still reads the surrounding code, and looks for stale text elsewhere.
-  - If those commits include a merge of `main`, review the whole branch and pass the branch as target. The range would include what `main` brought.
+  - If those commits include a merge of `main`, the range also holds what `main` brought. After conflicts or big changes in the same files, review the whole branch as round 1. After another merge, use the merge commit as `{sha}` only when every earlier own commit was reviewed; otherwise review the whole branch with the same round number.
 
 ## 1. Find the change
 
@@ -38,9 +38,10 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 ```
 
 - `{RS}` is the folder on the first line of `~/.claude/rules/rs-ai/core.md`.
-- Later rounds add `--since {sha}`, `--round {n}` and `--previous "{report of the round before}"`.
-- Add `--important "{why}"` for changes to the merge or revert code in `autopilot.py`, or when I ask for Claude.
+- Later rounds add `--since {sha}`, `--round {n}` and one `--previous "{report}"` for each earlier round, round 1 first. The dedicated PR text check adds `--text`.
+- Add `--important "{why}"` for changes to the merge or revert code in `autopilot_body.py`, or when I ask for Claude.
 - Add `--claude "{why}"` for a text change that needs Claude.
+- Output `Refused`: this computer is interactive only. Keep the PR a draft and tell me its review waits for a computer that is allowed to run it.
 - Exit code 3 means still running: run the `--wait` line it prints. Put no shell `timeout` around it, as that kills the reviewer it started.
 - Then read the report file it names.
 - Output `NO REVIEW`: tell me the change is unreviewed.
@@ -48,12 +49,13 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 ### All other repos
 
 - Start a fresh `rs-reviewer` subagent. Set no model or effort on the call, so its Opus and `high` apply even from a chat on another model.
-- Pass model `sonnet` for `since` targets (later rounds), and when all changed files are docs or only code comments changed. Rule, command, prompt and agent files count as code.
+- Pass model `sonnet` for `since` targets (later rounds), for the dedicated PR text check, and when all changed files are docs or only code comments changed. Rule, command, prompt and agent files count as code.
 - Agent not available: say so. Use a general-purpose subagent briefed with `agents/reviewer.md`, model `opus`, effort `high`.
 - Pass it:
   - target, head, base and note path
   - for changed screens, the mockup and built picture paths of each pair: from `screens.json` in the autopilot's feature folder, else the note's `Screens:` part plus your own picture
-  - for `since`, the previous findings, one line each (facts, not opinion)
+  - for a diff with an EF Core migration, the names of the generated files that `agents/reviewer.md` → Read the change leaves out (the reviewer may open them)
+  - for `since`, the findings of every earlier round, one line each with its round number (facts, not opinion)
 - Do not share your own view of the change. The value of the review is its independence.
 - Wait for the result within the same turn. A subagent may go to the background even if you asked for the foreground. Ending the turn can lose its answer, and an unattended stage chat would count the stage as finished.
 
@@ -85,7 +87,7 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 - Round 1: the whole branch, on Opus. A Vibe build's review runs on Vibe (`docs/autopilot.md` → Review rounds).
 - Later rounds: only the fix commits (`/rs:review since {sha}`) and how they interact with the surrounding code, on Sonnet.
 - Changes to docs or comments only are still reviewed, on Sonnet, because problems hide in docs. Rule, command, prompt and agent files count as code.
-- In RS.AI, its `AGENTS.md` sets the place and model of each round instead.
+- In RS.AI, its `AGENTS.md` sets the place and model of each round instead of the models named here.
 
 ### When it ends
 
@@ -102,14 +104,18 @@ python "{RS}/scripts/autopilot/autopilot.py" review {branch} --note "{note}"
 ### Fix and test
 
 - Fix every finding as `me/personality.md` → Autonomy says.
-- A code commit after the last round (such as a CI number or a hand-resolved conflict) needs its own round before you call the change ready. Fixes from that round need no further review where the rules above end it there.
+- A change made after a finished review gets only its new commits reviewed, as round 2 from the head that review read. Only a merge with conflicts or big changes in the same files starts again at round 1 with the whole branch.
+- A code commit after the last round (such as a CI number) needs its own round before you call the change ready. Fixes from that round need no further review where the rules above end it there.
+- A clean merge of `main` adds no round of its own when a round read every code commit of the branch before it.
+- Before you merge `main` in after last-round fixes that changed more than docs, review them in one more round (`since` the head that round read), also after round 3. Commit that round's own fixes after the merge. The autopilot's merge gate refuses an unread code commit before a merge.
 - After a round's fixes, run only the affected tests.
 - Run the full suite once, after the last fixes or after the clean round, before you report ready. Once is enough because it takes time (RS.AI's parallel run takes about 2.5 minutes).
 
 ### PR text findings
 
-- The reviewer reports them. Fix them with the round's other findings.
-- They never block a PR or trigger a round. A round with only those counts as clean.
+- Review the text in round 1 and once after the last round. Later fix rounds report nothing about it.
+- The dedicated text check reads only the PR text at head: use `--text` in RS.AI, or say that to the `rs-reviewer` subagent in another repo. Skip it when neither code nor text changed since a round that read the text.
+- Fix its findings once, without a recheck. They never block a PR or add a code round; a round with only text findings counts as clean.
 - Rewrite the PR text once, after all rounds.
 
 ### Record

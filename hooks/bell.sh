@@ -13,8 +13,10 @@
 # ends; a question through AskUserQuestion and a permission prompt still ring.
 # A scheduled wake-up (`session_crons`) does not keep it quiet. Claude Code
 # sends the input as compact JSON, with no space after the colon.
-# The hooks run it with `.`, in the hook's own shell, and it uses only bash
-# builtins (read, printf), so it starts no other process, like time-context.sh.
+# It starts like time-context.sh: the settings' command sources it in Git Bash
+# on Windows and hands over to bash with `exec` under `sh` on Linux. It uses
+# only bash builtins (read, printf), so the start adds no process; on Linux it
+# loads bash after `sh`.
 read -r -N 200000000 input || :
 # Each task is an object, so a list with work in it starts as `[{`.
 [[ $input == *'"hook_event_name":"Stop"'* && $input == *'"background_tasks":[{'* ]] && exit 0

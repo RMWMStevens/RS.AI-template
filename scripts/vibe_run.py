@@ -6,24 +6,37 @@
         [--branch <name>]       check that only this branch moved (a git worktree on that branch)
         [--readonly]            a review run: the worktree must come back unchanged
         [--checks "<command>"]  the repo's build and test command, run again after Vibe says it is done
+        [--ensure-dotnet <script> [--workload <name>]...]
+                                install the pinned SDK and workloads before Vibe and again before the checks
         [--measure]             also measure the memory of the checks: one more run of them
         [--allow <folder>]      one more folder the run may write in (repeat it); the worktree, the run folder, the folder of
-                                the prompt file and the system temp folder are always allowed
-    python vibe_run.py checks --cwd <folder> --out <folder> --checks "<command>" [--measure]   only the checks, no Vibe: writes exit.json
+                                the prompt file and the temp folder are always allowed
+        [--check <folder>]      a check run (`autopilot.py vibe-check`): it writes only in <folder>, starts only with our
+                                guard, without MCP servers, connectors and subagents, and takes no VIBE_ variable from the caller
+        [--tool <name>]         a tool the run may use (repeat it): all others are off
+        [--add-dir <folder>]    one more folder the run may read (repeat it)
+        [--system-prompt-file <file>]
+        [--price-limit 5]       dollars at list price; a check run has none without it
+    python vibe_run.py checks --cwd <folder> --out <folder> --checks "<command>"
+        [--ensure-dotnet <script> [--workload <name>]...] [--measure]   only the checks, no Vibe: writes exit.json
     python vibe_run.py findings <report.md>   the findings of a reviewer report, as JSON
 
 `run` starts `vibe -p` with the sign-in of Vibe itself (`MISTRAL_API_KEY` is removed from its environment: a set key wins in
 `-p` and moves the cost off the Pro allowance), waits, and writes `<out>/exit.json`. Just before the start it removes
-the old temp files that would stop Vibe (`clear_leftovers`). In exit.json:
+the old temp files that would stop Vibe (`clear_leftovers`). A new session in a worktree whose `AGENTS.md` imports files
+with `@{path}` gets their text before its prompt (`<out>/prompt-with-imports.md`): Vibe follows no import. In exit.json:
 `kind` ok, missing (no `vibe`), signin, 402, limit (exit code 3: a limit, a refusal or the time limit; or a spent week,
-with any exit code but 0), price (`PRICE_LIMIT` reached, also exit code 3) or crash (anything else); `damage`, what a run that
+with any exit code but 0), price (`PRICE_LIMIT` reached, also exit code 3), ensure-dotnet (the SDK or workload install
+failed), guard (no start: the run would not have our guard), project-files (no start: a `.vibe` that is not the default
+branch's) or crash (anything else); `damage`, what a run that
 failed did to the repo; `problems`, what the check found that Vibe did not say; `denied`, the tool calls the guard hook denied; `checks`;
-`usage` and `usd`, a list-price estimate, never money spent. Exit code 0: ok and no problems; 1: Vibe failed (the caller
-may fail over); 2: the check found a mismatch (the caller stops).
+`usage` and `usd`, a list-price estimate, never money spent. Exit code 0: ok and no problems; 1: Vibe or the SDK install
+failed, or the guard refused the start (the caller fails over only for Vibe's own kinds, and holds for ensure-dotnet);
+2: the check found a mismatch (the caller stops).
 
 The environment of the run holds `RS_VIBE_BUILDER=1`: `vibe/pre-tool.py` then denies `git push` and every `gh` call, so
 the caller pushes and opens the PR, and a write or edit outside the folders in `RS_VIBE_ALLOW` (see `--allow`). Its
-`VIBE_MODELS` makes the run compact at `COMPACT_AT` tokens; your own Vibe chats keep Vibe's default.
+`VIBE_MODELS` makes the run compact at `COMPACT_AT` tokens and gives Vibe the list prices for `--max-price`; your own Vibe chats keep Vibe's default.
 Tested with Vibe 3.2.7 (`--output json`, `--output-dir`, the session journal).
 """
 import argparse
@@ -43,6 +56,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = "vibe_run.py"
 CHECKS_LIMIT = 1800  # seconds
+DOTNET_LIMIT = 600  # seconds for an SDK and workload install; run_tree ends its whole process tree at the limit
 # A .NET build's helper processes end with the build, instead of waiting 15 minutes with their memory (docs/autopilot.md → Memory)
 NO_NODE_REUSE = {"MSBUILDDISABLENODEREUSE": "1"}
 # The measured run starts its own .NET compiler and Gradle, and compiles Kotlin inside Gradle, so the peak holds them: a
@@ -52,15 +66,32 @@ GRADLE_OWN = "-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.exe
 SIGN_IN = re.compile(r"sign-in has expired|not signed in|sign in again|expired or was revoked|vibe --setup", re.I)
 # Billing's sentence for a spent week, "You've used your weekly included Vibe usage"
 WEEK_SPENT = re.compile(r"weekly included Vibe usage", re.I)
+IMPORT = re.compile(r"(?<![^\s(])@([^\s`]+)")  # `@docs/x.md`, not an email address
+CODE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)|(`+)(?:(?!\n[ \t]*\n).)+?\2")  # a block, or a span
 PRICE_LIMIT = 5  # dollars at list price for one run with its subagents
 # Tokens at which a run's chat is summarised, instead of Vibe's 400,000: each call sends the whole chat again
 COMPACT_AT = 250_000
-# Vibe ignores an entry without `name` and `provider`, with only a warning (3.2.9). What it leaves out, such as the prices, stays.
-COMPACT_MODELS = [{"alias": "mistral-5-0-flash", "name": "mistral-5-0-flash", "provider": "mistral", "auto_compact_threshold": COMPACT_AT}]
+# Vibe ignores an entry without `name` and `provider`, with only a warning (3.2.9). Other omitted fields keep the values of Vibe's model catalog.
+# The catalog has no prices, and Vibe counts a model without prices as free, so this entry sets the list prices that --max-price uses.
+COMPACT_MODELS = [{
+    "alias": "mistral-5-0-flash",
+    "name": "mistral-5-0-flash",
+    "provider": "mistral",
+    "auto_compact_threshold": COMPACT_AT,
+    "input_price": 0.21,
+    "cached_input_price": 0.025,
+    "output_price": 0.60,
+}]
 PAYMENT = re.compile(r"\b402\b|payment required|allowance|quota|insufficient (?:credit|fund)", re.I)
 DENIED = re.compile(r"Denied tool '([^']+)'")
 TAIL = 30  # lines of a failing check kept in exit.json
 LEFTOVER_AGE = 3600  # seconds: a temp file of Vibe's plugin store lives only while one file is copied
+GUARD_HOOK = "rs-ai-guard"  # the name of our `pre_tool` hook in ~/.vibe/hooks.toml (setup.py `VIBE_HOOK_BLOCK`)
+# What a check run sets: an MCP server, a connector or a subagent would be a tool outside `--tool`
+CHECK_ENV = {"VIBE_ENABLE_MCP": "false", "VIBE_ENABLE_CONNECTORS": "false", "VIBE_ENABLE_SUBAGENTS": "false"}
+# What a `.vibe` folder can hold that changes a check's guard or tools. Vibe keeps the first of two hooks with one name and
+# reads a project's before mine, an agent file replaces `--enabled-tools`, and a config can move the model
+CHECK_REFUSES = ("hooks.toml", "config.toml", "agents", "plugins")
 
 
 def now():
@@ -74,7 +105,7 @@ def vibe_command():
 
 
 def write_folders(cwd, out, prompt_file, extra=()):
-    """The folders a run may write in: its worktree, its run folder, the folder of its prompt, the system temp folder and
+    """The folders a run may write in: its worktree, its run folder, the folder of its prompt, the temp folder and
     the `--allow` folders. vibe/pre-tool.py denies a write or edit anywhere else."""
     folders = [cwd, out, Path(prompt_file).resolve().parent, tempfile.gettempdir(), *extra]
     return [str(Path(f).resolve()) for f in folders]
@@ -86,10 +117,92 @@ def vibe_env(base=None, allow=()):
     env.update(NO_NODE_REUSE)
     env["RS_VIBE_BUILDER"] = "1"
     env["VIBE_MODELS"] = json.dumps(COMPACT_MODELS)
+    env["VIBE_DISABLED_TOOLS"] = json.dumps(["unified_harness_scratchpad"])
     env["RS_VIBE_ALLOW"] = os.pathsep.join(allow)
     # The run's own name for the test phone lock (phone_lock.py), never that of the chat that started the loop
     env["CLAUDE_CODE_SESSION_ID"], env["CLAUDE_PID"] = f"vibe-{os.getpid()}", str(os.getpid())
     return env
+
+
+def hooks_in(file):
+    """The hooks of a hooks.toml, or [] when there is no file. Raises OSError or ValueError when it cannot be read."""
+    import tomllib
+    if not os.path.exists(file):
+        return []
+    hooks = tomllib.loads(Path(file).read_text(encoding="utf-8")).get("hooks", [])
+    return [h for h in hooks if isinstance(h, dict)] if isinstance(hooks, list) else []
+
+
+def takes_the_guards_name(folder):
+    """Whether the project's `.vibe/hooks.toml` in `folder` has a hook named as our guard: Vibe would keep that one."""
+    try:
+        hooks = hooks_in(os.path.join(folder, ".vibe", "hooks.toml"))
+    except (OSError, ValueError):
+        return False  # Vibe cannot read it either, so it replaces nothing
+    return any(str(h.get("name", "")).strip().casefold() == GUARD_HOOK for h in hooks)
+
+
+def adapters():
+    """The `vibe/pre-tool.py` of this RS.AI, and of its main checkout when this is a worktree (the live test of a branch)."""
+    folders = [HERE.parent]
+    code, common = git(HERE.parent, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code == 0 and Path(common).name == ".git":
+        folders.append(Path(common).parent)
+    return [(f / "vibe" / "pre-tool.py").as_posix() for f in folders]
+
+
+def guard_is_ours():
+    """Whether my Vibe's hooks.toml holds the guard as setup.py writes it: the first hook of that name (Vibe keeps the
+    first), for every tool, strict. The command may lack the argument `bash=$BASH_VERSION`: a hooks.toml from an older setup
+    has none, and the adapter then reads more strictly."""
+    try:
+        hooks = hooks_in(load("vibe_store").VIBE_HOME / "hooks.toml")
+    except (OSError, ValueError):
+        return False
+    hook = next((h for h in hooks if h.get("name") == GUARD_HOOK), {})
+    return (hook.get("type") == "pre_tool" and hook.get("strict") is True and "match" not in hook
+            and hook.get("command") in {f"python -I '{adapter}'{argument}" for adapter in adapters()
+                                        for argument in ("", " bash=$BASH_VERSION")})
+
+
+def guard_problem(cwd, add_dirs, check):
+    """Why the run must not start, or "": it would not have our guard, or, for a check, a project file would change what
+    it may use."""
+    for folder in [cwd, *add_dirs]:
+        if takes_the_guards_name(folder):
+            return f"{folder}: its .vibe/hooks.toml has a hook named `{GUARD_HOOK}`, which would replace the guard"
+        if check:
+            if found := next((n for n in CHECK_REFUSES if os.path.lexists(os.path.join(folder, ".vibe", n))), None):
+                return f"{folder}: its .vibe/{found} can change the guard or the tools of a check"
+    if check:
+        home = Path(os.path.realpath(Path.home()))
+        for parent in Path(os.path.realpath(cwd)).parents:  # Vibe looks for a config.toml upward from its folder
+            if parent != home and os.path.lexists(parent / ".vibe" / "config.toml"):
+                return f"{parent}: its .vibe/config.toml would apply to the check"
+    if not guard_is_ours():
+        return ("~/.vibe/hooks.toml is missing or its guard is not RS.AI's, so Vibe would run without it. "
+                "Fix: run `python setup.py --vibe` in RS.AI")
+    return ""
+
+
+def project_files_problem(folders):
+    """Why the run must not start, or "": a folder's `.vibe` is not that of its default branch. Vibe reads a trusted
+    project's files before mine (hooks, agents, config), and a run could have written them."""
+    for folder in folders:
+        if not os.path.lexists(os.path.join(folder, ".vibe")):
+            continue
+        default = git(folder, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")[1].removeprefix("origin/") or "main"
+        spec = ":(icase).vibe"  # Vibe reads `.Vibe` too where the disk ignores case
+        changed = (("diff", "--name-only", "--ignore-submodules=none", f"origin/{default}...HEAD", "--", spec),
+                   ("status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=none", "--", spec))
+        answers = [git(folder, *args) for args in (*changed, ("ls-files", "--stage", "-v", "--", spec))]
+        if any(code for code, _ in answers):
+            return f"{folder}: git cannot say whether its .vibe is that of origin/{default}"
+        # `H 100…` is a plain file that `status` looks at: a lower-case or `S` mark hides a change, and what a link or a
+        # submodule holds can change unseen
+        if any(out for _, out in answers[:-1]) or any(not line.startswith("H 100") for line in answers[-1][1].splitlines()):
+            return f"{folder}: its .vibe is not that of origin/{default}, and it can change Vibe's guard, tools and model"
+    return ""
 
 
 def clear_leftovers():
@@ -120,15 +233,63 @@ def clear_leftovers():
         print(f"{SCRIPT}: leftover temp files of Vibe's plugin store: removed {removed}{''.join(stuck)}", file=sys.stderr)
 
 
-def command(vibe, prompt_file, out, model, thinking, session_id=None, resume=None, time_limit=10800):
+def repo_imports(cwd):
+    """The files that the worktree's AGENTS.md imports with `@{path}`, also through each other: Claude Code follows these,
+    Vibe does not. A path is relative to the file that names it; an `@` in code does not count; a file outside the
+    worktree, also through a link, is never read. Returns ([(path in the repo, text)], [each `.md` name not read])."""
+    root = Path(os.path.realpath(cwd))
+    files, missing, seen, todo = [], [], set(), [root / "AGENTS.md"]
+    for n, path in enumerate(todo):  # it grows on the way
+        path = Path(os.path.realpath(path))
+        if not path.is_relative_to(root) or not path.is_file():
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if n:
+            files.append((path.relative_to(root).as_posix(), text))
+        for name in IMPORT.findall(CODE.sub(" ", text)):
+            name = name.rstrip(".,;:!?)]}\"'")
+            found = Path(os.path.realpath(path.parent / os.path.expanduser(name)))
+            if found in seen:
+                continue
+            seen.add(found)
+            if found.is_relative_to(root) and os.path.isfile(found):
+                todo.append(found)
+            elif name.lower().endswith(".md"):
+                missing.append(name)
+    return files, missing
+
+
+def with_imports(cwd, prompt_file, out):
+    """The prompt file of a new session: `prompt_file` itself, or a copy with the files that AGENTS.md imports before it."""
+    files, missing = repo_imports(cwd)
+    if not files and not missing:
+        return prompt_file
+    parts = ["# Files that AGENTS.md imports\n\nThe files that this repo's `AGENTS.md` imports with `@` are already here, "
+             "each under its path: do not read them again."]
+    parts += [f"## {name}\n\n{text.strip()}" for name, text in files]
+    for name in missing:
+        parts.append(f"`{name}`: imported, but missing or outside the repo, so not here.")
+        print(f"{SCRIPT}: AGENTS.md imports {name}, which is missing or outside the repo: not read", file=sys.stderr)
+    path = Path(out) / "prompt-with-imports.md"
+    path.write_text("\n\n".join([*parts, "---", Path(prompt_file).read_text(encoding="utf-8")]), encoding="utf-8")
+    return path
+
+
+def command(vibe, prompt_file, out, model, thinking, session_id=None, resume=None, time_limit=10800,
+            price_limit=PRICE_LIMIT, tools=(), add_dirs=(), system_prompt_file=None, check=False):
     """The `vibe -p` command line. A run is new (`--session-id`) or goes on with answers (`--resume`). Vibe counts the price
-    of each run from zero, also of one that resumes."""
+    of each run from zero, also of one that resumes. `price_limit` None: no limit."""
     cmd = [vibe, "-p", "--prompt-file", str(prompt_file)]
     if not resume:
         cmd += ["--model", model, "--thinking", thinking]  # Vibe 3.2.7 refuses both on a resumed session: it keeps them
-    cmd += ["--trust", "--auto-approve", "--output", "json", "--output-dir", str(out), "--time-limit", str(time_limit),
-            "--max-price", str(PRICE_LIMIT)]
+    cmd += ["--trust", "--auto-approve", "--output", "json", "--output-dir", str(out), "--time-limit", str(time_limit)]
+    cmd += [] if price_limit is None else ["--max-price", str(price_limit)]
     cmd += ["--resume", resume] if resume else ["--session-id", session_id] if session_id else []
+    cmd += ["--agent", "default"] if check else []  # not the project's `default_agent`
+    cmd += [word for tool in tools for word in ("--enabled-tools", tool)]
+    cmd += [word for folder in add_dirs for word in ("--add-dir", str(folder))]
+    cmd += ["--system-prompt-file", str(system_prompt_file)] if system_prompt_file else []
     return cmd
 
 
@@ -162,6 +323,22 @@ def git(cwd, *args):
     return p.returncode, p.stdout.strip()
 
 
+def in_own_repo(cwd):
+    """Whether `cwd` shares its git common folder with the repo this script is in (a worktree of it counts)."""
+    def common(folder):
+        return os.path.normcase(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")[1])
+    own = common(HERE.parent)
+    return bool(own) and own == common(cwd)
+
+
+def hand_commit_ok(cwd, sha):
+    """Whether a hand commit on the default branch touches only `me/` and `projects/`: it has files, and all of them are
+    under those folders. `--no-renames` lists both sides of a move, `-z` keeps non-ASCII names unquoted."""
+    code, out = git(cwd, "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", sha)
+    files = [f for f in out.split("\0") if f]
+    return code == 0 and bool(files) and all(f.startswith(("me/", "projects/")) for f in files)
+
+
 def snapshot(cwd, branch):
     """What a run must not change but the item's branch: the default branch (tip and the number of its reflog entries),
     the tags, and the remote ref of the branch (only the caller pushes)."""
@@ -185,16 +362,29 @@ def moved(before, after, cwd, branch, readonly):
     if readonly and (before["head"] != after["head"] or before["status"] != after["status"]):
         problems.append("a review run changed the worktree (it must only read)")
     elif not readonly and after["status"]:
-        problems.append("the run left changes that are not committed (the loop pushes commits only): "  # SOFT_PROBLEMS in autopilot.py
+        problems.append("the run left changes that are not committed (the loop pushes commits only): "  # SOFT_PROBLEMS in autopilot_body.py
                         + "; ".join(after["status"].splitlines()[:5]))
     if before["tip"] != after["tip"]:
-        entries = git(cwd, "reflog", "show", "--format=%gs", f"refs/heads/{after['default']}")[1].splitlines()
+        entries = git(cwd, "reflog", "show", "--format=%H %gs", f"refs/heads/{after['default']}")[1].splitlines()
         new = entries[:max(len(entries) - before["reflog"], 0)]
-        # `commit: Sync ` and `rebase (finish)` are hooks/me-sync.py, which commits on the default branch of RS.AI and
-        # rebases it on origin when any Claude chat starts or ends
-        mine = ("pull", "merge", "fast-forward", "update by push", "commit: Sync ", "rebase (finish)")
-        if any(not e.startswith(mine) for e in new) or not new:
-            problems.append(f"`{after['default']}` moved by something other than a pull: {'; '.join(new)[:200] or 'no reflog entry'}")
+        # Git's own moves are fine. hooks/me-sync.py commits me/ and projects/ on the default branch and rebases it
+        # when a chat starts or ends, and a chat may commit those folders there with any message, so a `commit: `
+        # passes by its files, only in the repo this script is in. The hashes come from the reflog, which keeps the
+        # ones made during the run even when a later rebase gives them new hashes.
+        mine = ("pull", "merge", "fast-forward", "update by push", "rebase (finish)")
+        own = in_own_repo(cwd)
+        refused = []
+        for entry in new:
+            sha, _, subject = entry.partition(" ")
+            if subject.startswith(mine):
+                continue
+            if own and subject.startswith("commit: ") and hand_commit_ok(cwd, sha):
+                continue
+            refused.append(f"{sha[:8]} {subject[:50]}")  # short, so a caller's cut keeps more than one
+        if refused or not new:
+            more = f"; and {len(refused) - 5} more" if len(refused) > 5 else ""
+            problems.append(f"`{after['default']}` moved by something other than a pull: "
+                            f"{'; '.join(refused[:5]) + more if refused else 'no reflog entry'}")
     gone = set(before["tags"].splitlines()) - set(after["tags"].splitlines())  # a tag another chat's fetch brought in is no problem
     if gone:
         problems.append("a tag was removed or moved: " + ", ".join(sorted(g.split(" ")[0] for g in gone)))
@@ -206,6 +396,23 @@ def moved(before, after, cwd, branch, readonly):
 def run_in(folder, checks, extra):
     return load("run_tree").run_tree(checks, CHECKS_LIMIT, shell=True, cwd=folder, text=True, encoding="utf-8", errors="replace",
                                      env={**os.environ, **NO_NODE_REUSE, **extra})
+
+
+def ensure_dotnet(cwd, script, workloads):
+    """Installs the SDK and workloads in the detached run, not in the autopilot's locked tick. Returns the error text,
+    else None. run_tree ends the installer and its children at DOTNET_LIMIT."""
+    if os.name == "nt" or not script:
+        return None
+    try:
+        done = load("run_tree").run_tree(["bash", script, cwd, *workloads], DOTNET_LIMIT,
+                                        text=True, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return f"ensure-dotnet did not end within {DOTNET_LIMIT // 60} minutes; its process tree was stopped"
+    except OSError as error:
+        return f"ensure-dotnet could not run ({type(error).__name__}: {error})"
+    if done.returncode:
+        return f"ensure-dotnet failed (exit {done.returncode}): {(done.stderr or done.stdout).strip()[:300]}"
+    return None
 
 
 def tail_of(p):
@@ -229,14 +436,14 @@ def measure(cwd, checks):
     copy = tempfile.mkdtemp(prefix="rs-measure-")
     git = ["git", "-C", cwd, "worktree"]
     try:
-        peak = load("autopilot/pc").peak_meter()
+        peak = load("autopilot/pc" if os.name == "nt" else "autopilot/pc_linux").peak_meter()
         subprocess.run([*git, "add", "--detach", copy, "HEAD"], check=True, capture_output=True, timeout=300)
         gradle = f"{os.environ.get('GRADLE_OPTS', '')} {GRADLE_OWN}".strip()
         p = run_in(copy, checks, {**OWN_HELPERS, "GRADLE_OPTS": gradle})
         if p.returncode:  # a failed run can stop early, so its peak says nothing
             return {"peakError": f"the checks fail in a clean copy: {tail_of(p)}"}
         return {"peakGb": -(-peak() * 10 // 2**30) / 10}
-    except (OSError, AttributeError, subprocess.SubprocessError) as e:  # AttributeError: not Windows
+    except (OSError, AttributeError, subprocess.SubprocessError) as e:  # AttributeError: neither Windows nor Linux
         return {"peakError": str(e)}
     finally:
         subprocess.run([*git, "remove", "--force", copy], capture_output=True)
@@ -332,26 +539,57 @@ def list_price(out):
 
 
 def run(args):
+    load("unattended").require()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     result = {"kind": "crash", "exit": None, "started": now(), "problems": [], "denied": [], "checks": {"ran": False},
               "estimate": "list price"}
+    if not (args.readonly or args.check):
+        error = ensure_dotnet(args.cwd, args.ensure_dotnet, args.workload)
+        if error:
+            result.update(kind="ensure-dotnet", error=error, ensurePhase="before-vibe")
+            return finish(out, result)
+    if args.check:  # before anything reads them: the caller's VIBE_BIN, VIBE_HOME and config variables count for nothing
+        for name in [n for n in os.environ if n.upper().startswith("VIBE_") or n.upper() == "AGENTS_HOME"]:
+            del os.environ[name]
     vibe = vibe_command()
     if not vibe:
         result.update(kind="missing", error="`vibe` is not on PATH: install Mistral Vibe (uv tool install mistral-vibe) and sign in with `vibe --setup`")
         return finish(out, result)
+    if problem := guard_problem(args.cwd, args.add_dir, bool(args.check)):
+        result.update(kind="guard", error=problem)
+        return finish(out, result)
+    if problem := project_files_problem([args.cwd, *args.add_dir]):
+        result.update(kind="project-files", error=problem)
+        return finish(out, result)
     before = snapshot(args.cwd, args.branch) if args.branch else None
-    cmd = command(vibe, args.prompt_file, out, args.model, args.thinking, args.session_id, args.resume, args.time_limit)
+    # a resumed session still has them
+    prompt_file = args.prompt_file if args.resume else with_imports(args.cwd, args.prompt_file, out)
+    price_limit = args.price_limit
+    if price_limit is None and not args.check:  # a check run has none: its count and price are not capped
+        price_limit = PRICE_LIMIT
+    cmd = command(vibe, prompt_file, out, args.model, args.thinking, args.session_id, args.resume, args.time_limit,
+                  price_limit, args.tool, args.add_dir, args.system_prompt_file, bool(args.check))
     err = out / "err.txt"
-    env = vibe_env(allow=write_folders(args.cwd, out, args.prompt_file, args.allow))
+    if args.check:
+        env = {**vibe_env(allow=[str(Path(args.check).resolve())]), **CHECK_ENV, "RS_VIBE_CHECK": "1"}
+    else:
+        env = vibe_env(allow=write_folders(args.cwd, out, args.prompt_file, args.allow))
     clear_leftovers()
     try:
         with open(out / "out.json", "w", encoding="utf-8") as o, open(err, "w", encoding="utf-8") as e:
-            p = subprocess.run(cmd, cwd=args.cwd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e,
-                               timeout=args.time_limit + 300)
-        code = p.returncode
-    except subprocess.TimeoutExpired:
-        code = 3  # the time limit of Vibe itself did not end it: same kind as a limit
+            # not run_tree(): it captures the output, and this goes to files
+            p = subprocess.Popen(cmd, cwd=args.cwd, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e,
+                                 start_new_session=os.name != "nt")
+            try:
+                code = p.wait(timeout=args.time_limit + 300)
+            except subprocess.TimeoutExpired:
+                load("run_tree").end_tree(p)  # with what Vibe started, which would go on in the worktree
+                p.wait()
+                code = 3  # the time limit of Vibe itself did not end it: same kind as a limit
+            except BaseException:
+                load("run_tree").end_tree(p)
+                raise
     except OSError as error:
         result.update(error=f"could not start {vibe}: {error}")
         return finish(out, result)
@@ -387,6 +625,11 @@ def run(args):
                 result["error"] = "; ".join([*damage, result["error"]])[:300]
     if result["kind"] == "ok":
         if args.checks:
+            # Vibe may have moved global.json: read the pin again now, immediately before the checks.
+            error = ensure_dotnet(args.cwd, args.ensure_dotnet, args.workload)
+            if error:
+                result.update(kind="ensure-dotnet", error=error, ensurePhase="after-vibe")
+                return finish(out, result)
             result["checks"] = run_checks(args.cwd, args.checks, args.measure)
             if not result["checks"]["ok"]:
                 last = (result["checks"]["tail"].splitlines() or [""])[-1]
@@ -400,7 +643,11 @@ def checks_only(args):
     """The repo's checks with no Vibe run: the same exit.json, for the loop."""
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    result = {"kind": "ok", "exit": 0, "started": now(), "problems": [], "denied": []}
+    result = {"kind": "ok", "exit": 0, "started": now(), "problems": [], "denied": [], "checks": {"ran": False}}
+    error = ensure_dotnet(args.cwd, args.ensure_dotnet, args.workload)
+    if error:
+        result.update(kind="ensure-dotnet", exit=None, error=error, ensurePhase="checks")
+        return finish(out, result)
     result["checks"] = run_checks(args.cwd, args.checks, args.measure)
     if not result["checks"]["ok"]:
         result["problems"].append("the repo's checks fail")
@@ -409,7 +656,9 @@ def checks_only(args):
 
 def finish(out, result):
     result["ended"] = now()
-    (Path(out) / "exit.json").write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
+    part = Path(out) / "exit.json.tmp"  # replaced in one step: the loop reads exit.json while a run ends
+    part.write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(part, Path(out) / "exit.json")
     print(json.dumps({k: result.get(k) for k in ("kind", "exit", "problems", "denied", "usd", "error")}, ensure_ascii=False))
     return 0 if result["kind"] == "ok" and not result["problems"] else 1 if result["kind"] != "ok" else 2
 
@@ -465,11 +714,19 @@ def main():
     r.add_argument("--allow", action="append", default=[])
     r.add_argument("--checks")
     r.add_argument("--measure", action="store_true", help="also measure the memory of the checks: one more run of them")
+    r.add_argument("--check", help="a check run that writes only in this folder")
+    r.add_argument("--tool", action="append", default=[])
+    r.add_argument("--add-dir", action="append", default=[])
+    r.add_argument("--system-prompt-file")
+    r.add_argument("--price-limit", type=float)
     c = sub.add_parser("checks")
     c.add_argument("--cwd", required=True)
     c.add_argument("--out", required=True)
     c.add_argument("--checks", required=True)
     c.add_argument("--measure", action="store_true")
+    for parser in (r, c):
+        parser.add_argument("--ensure-dotnet", help="the add-on's SDK and workload installer, run before Vibe and checks")
+        parser.add_argument("--workload", action="append", default=[])
     f = sub.add_parser("findings")
     f.add_argument("report")
     args = ap.parse_args()
@@ -482,6 +739,8 @@ def main():
         sys.exit(f"{SCRIPT}: give exactly one of --session-id and --resume")
     if args.readonly and not args.branch:
         sys.exit(f"{SCRIPT}: --readonly needs --branch")
+    if os.environ.get("RS_VIBE_CHECK"):
+        sys.exit(f"{SCRIPT}: a check run starts no other Vibe")
     return run(args)
 
 

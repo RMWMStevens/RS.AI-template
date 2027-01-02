@@ -9,6 +9,17 @@ class FakePC:
         self.ram, self.commit, self.idle, self.full = 16 * GB, 16 * GB, 0, False
         self.windows, self.closed = [], []
         self.lowered, self.higher, self.priority_error = [], set(), None
+        self.temp, self.temp_entries = None, []  # None: /tmp is no file system of its own
+        self.numbers = None  # for the memory log; None: this computer saves none
+
+    def memory_numbers(self, folder):
+        return self.numbers and dict(self.numbers)
+
+    def temp_space(self):
+        return self.temp
+
+    def temp_sizes(self):
+        return list(self.temp_entries)
 
     def lower_priority(self, pid):
         if self.priority_error:

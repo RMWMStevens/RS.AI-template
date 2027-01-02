@@ -2,37 +2,43 @@
 """PreToolUse hook for Write and Edit: block code comments that break the comment rules.
 
 Only comment text is checked. The patterns are narrow, because a hit blocks the write.
+
+A call may keep a comment that the replaced text holds: `old_string` of an Edit, or the file on disk for a Write.
+Each copy counts once, so one more copy of such a comment is new.
 """
 
 import json
 import os
 import re
 import sys
+from collections import Counter
 
 EXTENSIONS = (".cs", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx")
 JSX_EXTENSIONS = (".tsx", ".jsx")
 
 # A line that is a comment from its first character on.
 LINE_MARKER = re.compile(r"\s*(?://+|/\*+|\*+) ?")
-# A comment after code. The space before it keeps URLs out.
-TRAILING_MARKER = re.compile(r"(?<!\S)//")
-JSX_CLOSED = re.compile(r"\{\s*/\*+(.*?)\*+/")
-JSX_OPEN = re.compile(r"\{\s*/\*+")
+# Comments after code. The space before them keeps URLs out.
+INLINE_LINE = re.compile(r"(?:^|\s)//+\s?(.*)$")
+INLINE_BLOCK = re.compile(r"(?:^|\s)/\*+\s?(.*?)(?:\*+/|$)")
+# A JSX comment that ends on its line, and one that stays open.
+JSX_CLOSED = re.compile(r"\{\s*/\*+(.*?)\*+/\s*\}")
+JSX_OPEN = re.compile(r"\{\s*/\*+((?:(?!\*/).)*)$")
 
 REFERENCES = (
-    re.compile(r"(?<![\w.-])[\w.-]+/[\w.-]+#\d+"),
+    re.compile(r"\b[\w.-]+/[\w.-]+#\d+\b"),  # owner/repo and a number
     re.compile(r"github\.com/\S*?/(?:issues|pull)/\d+", re.I),
     re.compile(
         r"\b(?:issue|PR|pull request|fix(?:es|ed)?|close[sd]?|resolve[sd]?|ticket|bug)"
         r"\s*#\s*\d+",
         re.I,
     ),
-    re.compile(r"(?<![\w&/#])#\d{3,}\b"),
     re.compile(r"\bPR\s*\d+", re.I),
     re.compile(r"\bpull request\s*\d+", re.I),
 )
+BARE_NUMBER = re.compile(r"(?<![\w&/#])#(\d{3,})\b")
 
-WORKING_NOTE = re.compile(r"notes/\d{8}-")
+WORKING_NOTE = re.compile(r"\bnotes/\d{8}-")
 
 NARRATION = re.compile(
     r"\b(?:was\s+(?:previously|formerly|originally)|previously|formerly|used\s+to"
@@ -64,7 +70,7 @@ FORMAL_WORD = re.compile(r"\b(?:%s)\b" % "|".join(PLAIN_WORDS), re.I)
 
 BARE_CODE = ("{", "}", "});", "},", "()")
 CODE_KEYWORD = re.compile(
-    r"(?:var|let|const|public|private|protected|internal|static|void|async|await|return"
+    r"^(?:var|let|const|public|private|protected|internal|static|void|async|await|return"
     r"|using|import|export|namespace|class|interface|function|foreach|switch)\b"
 )
 # The start of a tag. A comment that starts so and ends with `>` holds markup only: prose seldom does both.
@@ -77,12 +83,17 @@ ADVICE = (
 )
 
 
+def full_path(path, cwd):
+    """Returns the absolute path of the file. A relative one starts at the chat's folder."""
+    base = cwd if isinstance(cwd, str) and cwd else os.getcwd()
+    return os.path.abspath(os.path.join(base, path))
+
+
 def is_covered(path, cwd):
     """True for a code file inside a git repo and outside the temp folder."""
-    if not path.endswith(EXTENSIONS):
+    if not path.lower().endswith(EXTENSIONS):
         return False
-    base = cwd if isinstance(cwd, str) and cwd else os.getcwd()
-    target = os.path.abspath(os.path.join(base, path))
+    target = full_path(path, cwd)
     env = os.environ
     temp = env.get("TMPDIR") or env.get("TEMP") or env.get("TMP") or "/tmp"
     temp = os.path.join(os.path.normcase(os.path.abspath(temp)), "")
@@ -96,31 +107,55 @@ def is_covered(path, cwd):
     return False
 
 
+def plain_comment_spans(line):
+    """Returns each plain comment's text, stopping a closed block at its own end."""
+    stripped = line.lstrip()
+    marker = LINE_MARKER.match(stripped)
+    if marker and marker.group().lstrip().startswith("//"):
+        return [stripped[marker.end():]]
+    if not marker:
+        inline = INLINE_LINE.search(line)
+        return [inline.group(1)] if inline else []
+
+    start = marker.end()
+    end = stripped.find("*/", 2 if stripped.startswith("/*") else 0)
+    if end < 0:
+        return [stripped[start:]]
+    rest = stripped[end + 2:]
+    inline = INLINE_LINE.search(rest)
+    blocks = INLINE_BLOCK.findall(rest[:inline.start()] if inline else rest)
+    return [stripped[start:end].rstrip("*"), *blocks, *([inline.group(1)] if inline else [])]
+
+
 def comment_texts(line, jsx):
     """Returns (text, is a JSX comment) for each comment on the line."""
-    texts = []
-    plain_start = len(line)
-    marker = LINE_MARKER.match(line) or TRAILING_MARKER.search(line)
-    if marker:
-        plain_start = marker.start()
-        texts.append((line[marker.end():], False))
+    plain = plain_comment_spans(line)
+    texts = [(span, False) for span in plain]
     if jsx:
-        end = 0
-        for match in JSX_CLOSED.finditer(line):
-            end = match.end()
-            # One that starts inside the plain comment is already read.
-            if match.start() < plain_start:
-                texts.append((match.group(1), True))
-        opening = JSX_OPEN.search(line, end)
-        if opening and opening.start() < plain_start:
-            texts.append((line[opening.end():], True))
+        spans = [match.group(1) for match in JSX_CLOSED.finditer(line)]
+        opening = JSX_OPEN.search(JSX_CLOSED.sub(" ", line))
+        if opening:
+            spans.append(opening.group(1))
+        # A span that a plain comment already holds is not read twice.
+        texts += [(span, True) for span in spans
+                  if not any(span.strip() in text for text in plain)]
     return [(text.strip(), is_jsx) for text, is_jsx in texts if text.strip()]
+
+
+def has_code_mark(text):
+    """True for an assignment or block, a call bracket, or a statement's opening bracket."""
+    if any(mark in text for mark in "=;{"):
+        return True
+    if re.match(r"^(?:using|foreach|switch)\s*\(", text):
+        return True
+    return any(char == "(" and number and (text[number - 1].isalnum() or text[number - 1] in "_>]")
+               for number, char in enumerate(text))
 
 
 def is_code(text):
     if (text.endswith(";") or text in BARE_CODE) and set(text) & set("=(){}<>"):
         return True
-    return bool(CODE_KEYWORD.match(text) and set(text) & set("=(;{"))
+    return bool(CODE_KEYWORD.match(text) and has_code_mark(text))
 
 
 def broken_rules(text, is_jsx):
@@ -129,6 +164,13 @@ def broken_rules(text, is_jsx):
     for pattern in REFERENCES:
         match = pattern.search(text)
         if match:
+            hits.append(("issue or PR reference", match.group()))
+            break
+    if not hits:
+        for match in BARE_NUMBER.finditer(text):
+            digits = match.group(1)
+            if len(digits) in (3, 6) and len(set(digits)) == 1:
+                continue  # a numeric colour such as #000 or #333333
             hits.append(("issue or PR reference", match.group()))
             break
     match = WORKING_NOTE.search(text)
@@ -148,6 +190,39 @@ def broken_rules(text, is_jsx):
     return hits
 
 
+def comments_of(text, jsx):
+    """Yields (line number, line, comment) for each comment, as comment_texts returns it."""
+    for number, line in enumerate(text.split("\n"), 1):
+        for comment in comment_texts(line, jsx):
+            yield number, line, comment
+
+
+def report(text, jsx, kept):
+    """Returns the message lines for the broken rules in `text`. `kept` counts the comments that may stay."""
+    left = Counter(kept)
+    lines = []
+    for number, line, comment in comments_of(text, jsx):
+        if left[comment]:
+            left[comment] -= 1
+            continue
+        for rule, matched in broken_rules(*comment):
+            lines.append('  Line %d: %s: "%s"' % (number, rule, matched))
+            lines.append("      " + line.strip())
+    return lines
+
+
+def replaced_text(tool, tool_input, target):
+    """Returns the text that this call replaces, or "" when there is none to read."""
+    if tool == "Edit":
+        old = tool_input.get("old_string")
+        return old if isinstance(old, str) else ""
+    try:
+        with open(target, encoding="utf-8-sig") as file:
+            return file.read()
+    except (OSError, ValueError):  # ValueError also means a file that is not UTF-8
+        return ""
+
+
 def evaluate(data):
     """Returns (exit code, message lines) for one hook call."""
     try:
@@ -164,13 +239,11 @@ def evaluate(data):
     except (OSError, ValueError):
         return 0, []
 
-    jsx = path.endswith(JSX_EXTENSIONS)
-    found = []
-    for number, line in enumerate(text.split("\n"), 1):
-        for comment, is_jsx in comment_texts(line, jsx):
-            for rule, matched in broken_rules(comment, is_jsx):
-                found.append('  Line %d: %s: "%s"' % (number, rule, matched))
-                found.append("      " + line.strip())
+    jsx = path.lower().endswith(JSX_EXTENSIONS)
+    found = report(text, jsx, ())
+    if found:  # the old text is read only after a hit, so most calls open no file
+        old = replaced_text(data["tool_name"], data["tool_input"], full_path(path, data.get("cwd")))
+        found = report(text, jsx, (comment for _, _, comment in comments_of(old, jsx)))
     if not found:
         return 0, []
     header = [
