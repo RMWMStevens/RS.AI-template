@@ -1,7 +1,8 @@
 """Tests of the mockup check for screens (screens.py) and the places that call it: the guard, the merge check, the
 design end, the review brief and the limits of a question that waits for a device."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -14,18 +15,11 @@ from pathlib import Path
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(KIT)), "hooks", "tests"))
-from git_fixture import remove_tree, turn_off_git_maintenance  # noqa: E402
+from git_fixture import copy_repos, load, remove_tree, turn_off_git_maintenance  # noqa: E402
 
 if "RS_AUTOPILOT_HOME" not in os.environ:  # never this PC's autopilot folder (test_autopilot.py sets it first in one run)
     os.environ["RS_AUTOPILOT_HOME"] = tempfile.mkdtemp(prefix="rs-autopilot-screens-")
     unittest.addModuleCleanup(remove_tree, os.environ["RS_AUTOPILOT_HOME"])
-
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 with unittest.mock.patch.dict(os.environ, {"USERPROFILE": os.environ["RS_AUTOPILOT_HOME"],  # an add-on looks for its
@@ -48,17 +42,26 @@ def head_of(folder):
 class Repo(unittest.TestCase):
     """A repo with `origin/main`, a feature folder and a notes README."""
 
+    @classmethod
+    def setUpClass(cls):
+        """The repo, built once: each test gets a copy."""
+        cls.template = Path(tempfile.mkdtemp(prefix="screens-template-"))
+        cls.addClassCleanup(remove_tree, cls.template)
+        turn_off_git_maintenance()
+        run_git(cls.template, "init", "-q", "-b", "main")
+        for k, v in (("user.name", "t"), ("user.email", "t@example.com")):
+            run_git(cls.template, "config", k, v)
+        (cls.template / "start.txt").write_text("x", encoding="utf-8")
+        run_git(cls.template, "add", "-A")
+        run_git(cls.template, "commit", "-q", "-m", "start.txt")
+        run_git(cls.template, "update-ref", "refs/remotes/origin/main", "HEAD")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="screens-"))
         self.addCleanup(remove_tree, self.tmp)
         self.repo, self.item = self.tmp / "app", self.tmp / "item"
-        self.repo.mkdir(), self.item.mkdir()
-        run_git(self.repo, "init", "-q", "-b", "main")
-        turn_off_git_maintenance()
-        for k, v in (("user.name", "t"), ("user.email", "t@example.com")):
-            run_git(self.repo, "config", k, v)
-        self.commit("start.txt")
-        run_git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.item.mkdir()
+        copy_repos(self.template, self.repo)
         self.readme = self.tmp / "README.md"
         self.readme.write_text("Lokale map: `app`\n\nFirst screen: Import, seen\n", encoding="utf-8")
         self.mockup, self.built = self.item / "mockup.png", self.item / "built.png"
@@ -253,6 +256,14 @@ class MergeTests(unittest.TestCase):
                                           screens_refusal=lambda *a: "no pictures"):
             self.assertIn("no pictures", ap.merge_check({}, item, pr))
             self.assertNotIn("no pictures", ap.merge_check({}, item, pr, said_yes=True))
+            records = Path(ap.vibe_checks().path(ap.HOME, "k"))
+            records.parent.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(records.unlink)
+            records.write_text(json.dumps({"runs": [{"name": "live", "refused": "no"}]}), encoding="utf-8")
+            held = " ".join(ap.merge_check({}, item, pr))
+            self.assertIn("no good run of the Vibe check `live`", held)
+            self.assertIn("vibe-check --name {name} --prompt-file {file}", held)
+            self.assertNotIn("Vibe check", " ".join(ap.merge_check({}, item, pr, said_yes=True)))
 
 
 class DesignNoteTests(unittest.TestCase):
@@ -309,22 +320,24 @@ class BriefTests(Repo):
     def test_the_brief_lists_the_pairs(self):
         item = {"key": "screens-brief", "note": None}
         v = {"worktree": str(self.repo), "branch": "b", "base": "main", "pr": None}
+        head = head_of(self.repo)  # a real commit: the brief lists the range's files with git
         folder = Path(ap.item_file(item["key"], ""))
         folder.mkdir(parents=True, exist_ok=True)
         self.addCleanup(remove_tree, folder)
+        mockup = (self.tmp / "import.png").as_posix()  # a full path
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "screens": [
-            {"name": "Import", "mockup": "C:/m/import.png", "built": "built.png", "verdict": "matches"}]}), encoding="utf-8")
-        brief = ap.review_brief(item, v, 1, "a" * 40)
-        self.assertIn("mockup `C:/m/import.png`", brief)
+            {"name": "Import", "mockup": mockup, "built": "built.png", "verdict": "matches"}]}), encoding="utf-8")
+        brief = ap.review_brief(item, v, 1, head)
+        self.assertIn(f"mockup `{mockup}`", brief)
         self.assertIn(f"built `{(folder / 'built.png').as_posix()}`", brief)
         self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
         self.assertNotIn("identical:", brief)
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "screens": [
             {"name": "Import", "mockup": "m.png", "built": "built.png", "verdict": "matches",
              "identical": "two real screenshots"}]}), encoding="utf-8")
-        self.assertIn("differences: none; identical: two real screenshots", ap.review_brief(item, v, 1, "a" * 40))
+        self.assertIn("differences: none; identical: two real screenshots", ap.review_brief(item, v, 1, head))
         (folder / "screens.json").write_text(json.dumps({"head": "a" * 40, "noChange": "only words"}), encoding="utf-8")
-        brief = ap.review_brief(item, v, 1, "a" * 40)
+        brief = ap.review_brief(item, v, 1, head)
         self.assertIn('nobody sees a difference: "only words"', brief)
         self.assertIn(f"`{(folder / 'screens.json').as_posix()}`", brief)
 

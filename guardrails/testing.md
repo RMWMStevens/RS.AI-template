@@ -5,6 +5,8 @@ paths:
   - "**/*.tsx"
   - "**/*.js"
   - "**/*.jsx"
+  - "**/*.mjs"
+  - "**/*.cjs"
   - "**/*.py"
 ---
 # Testing
@@ -13,7 +15,7 @@ paths:
 
 - Every requirement in the work note.
 - Every bug fix, with a test that failed before the fix.
-- Every error path that protects data.
+- Every error path that protects data. For a destructive operation, write the failure test first.
 
 ## Coverage per layer
 

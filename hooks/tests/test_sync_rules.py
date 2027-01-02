@@ -6,6 +6,9 @@ SessionStart input on stdin. The copy sits in a throwaway RS.AI with a stub me-s
 throwaway home folder, so no test touches this PC's rules or starts a git sync.
 """
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import hashlib
 import json
 import os
 import shutil
@@ -14,6 +17,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from git_fixture import load  # noqa: E402
 
 HOOKS = Path(__file__).resolve().parent.parent
 STUB_ME_SYNC = 'def report_and_start():\n    print("me-sync started")\n'
@@ -38,6 +45,9 @@ class ProjectLinkTests(unittest.TestCase):
         self.settings.write_text(json.dumps({"hooks": {"SessionEnd": [{"hooks": [
             {"type": "command", "command": f'python -I "{self.rs.as_posix()}/hooks/me-sync.py" start'}]}]}}),
             encoding="utf-8")
+        # The stamp of a setup run over this throwaway RS.AI, which has no setup files.
+        (self.home / ".rs-ai").mkdir()
+        (self.home / ".rs-ai" / "setup-stamp").write_text(hashlib.sha256().hexdigest() + "\n", encoding="utf-8")
         self.work = self.tmp / "work"
         self.project("example-site", "# Example\n\nLokale map: `example.site`\n\nKorte notitie.\n")
         # The first run copies the rules and says so; the runs in the tests then have nothing to copy.
@@ -51,10 +61,12 @@ class ProjectLinkTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(readme, encoding="utf-8")
 
-    def start(self, stdin: bytes, *args: str, config: Path = None) -> str:
+    def start(self, stdin: bytes, *args: str, config: Path = None, **stage) -> str:
         env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home))
         env.pop("CLAUDE_CONFIG_DIR", None)
         env.pop("VIBE_HOME", None)
+        env.pop("RS_STAGE_ITEM", None)  # these tests may run in a stage chat of the autopilot
+        env.update(stage)
         if config:
             env["CLAUDE_CONFIG_DIR"] = str(config)
         result = subprocess.run([sys.executable, "-I", str(self.rs / "hooks" / "sync-rules.py"), *args],
@@ -201,6 +213,63 @@ class ProjectLinkTests(unittest.TestCase):
                 self.assertIn("valid Claude Code settings file", lines[0])
                 self.assertEqual(lines[1], "me-sync started")
 
+    def setup_lines(self) -> list:
+        return [line for line in self.start(b"").splitlines() if "setup files changed" in line]
+
+    def test_changed_setup_files_are_said_until_the_stamp_matches(self):
+        self.assertEqual(self.setup_lines(), [])
+        (self.rs / "settings").mkdir()
+        (self.rs / "settings" / "settings.template.json").write_text("{}\n", encoding="utf-8")
+        for _ in range(2):  # it comes back until setup ran
+            lines = self.setup_lines()
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn(f"`python \"{self.rs.as_posix()}/setup.py\"` now, without asking", lines[0])
+        sync_rules = load("sync_rules_under_test", self.rs / "hooks" / "sync-rules.py")
+        with mock.patch.object(sync_rules, "SETUP_STAMP", self.home / ".rs-ai" / "setup-stamp"):
+            self.assertTrue(sync_rules.setup_needed())
+            sync_rules.mark_setup_done()
+            self.assertFalse(sync_rules.setup_needed())
+        self.assertEqual(self.setup_lines(), [])
+        (self.rs / "addons" / "extra").mkdir(parents=True)
+        (self.rs / "addons" / "extra" / "setup.py").write_text("print()\n", encoding="utf-8")
+        self.assertEqual(len(self.setup_lines()), 1)
+
+    def test_with_the_fresh_code_hook_the_chat_start_says_nothing_of_setup(self):
+        (self.home / ".rs-ai" / "setup-stamp").unlink()
+        self.assertEqual(len(self.setup_lines()), 1)
+        settings = json.loads(self.settings.read_text(encoding="utf-8"))
+        settings["hooks"]["UserPromptSubmit"] = [{"hooks": [
+            {"type": "command", "command": "python", "args": ["-I", f"{self.rs.as_posix()}/hooks/fresh-code.py"]}]}]
+        self.settings.write_text(json.dumps(settings), encoding="utf-8")
+        self.assertEqual(self.setup_lines(), [])
+
+    def assert_no_stamp_written(self, *named: str) -> None:
+        stamp = self.home / ".rs-ai" / "setup-stamp"
+        stamp.write_text("kept\n", encoding="utf-8")
+        sync_rules = load("sync_rules_under_test", self.rs / "hooks" / "sync-rules.py")
+        with mock.patch.object(sync_rules, "SETUP_STAMP", stamp), self.assertRaises(RuntimeError) as raised:
+            sync_rules.mark_setup_done()
+        for text in (self.rs.as_posix(), *named):
+            self.assertIn(text, str(raised.exception))
+        self.assertEqual(stamp.read_text(encoding="utf-8"), "kept\n")
+
+    def test_no_stamp_is_written_without_a_setup_file(self):
+        self.assert_no_stamp_written("no setup file found")
+
+    def test_no_stamp_is_written_from_a_worktree(self):
+        (self.rs / "settings").mkdir()
+        (self.rs / "settings" / "settings.template.json").write_text("{}\n", encoding="utf-8")
+        (self.rs / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n", encoding="utf-8")
+        self.assert_no_stamp_written("is a git worktree")
+
+    def test_without_the_rules_folder_the_line_names_setup(self):
+        (self.home / ".rs-ai" / "setup-stamp").unlink()
+        shutil.rmtree(self.home / ".claude" / "rules" / "rs-ai")
+        lines = self.setup_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("/setup.py\"` now", lines[0])
+        self.assertNotIn("setup files changed", self.start(b"", RS_STAGE_ITEM="item"))
+
     def test_copy_only_does_not_check_the_chat_end_hook(self):
         self.settings.unlink()
         self.assertEqual(self.start(b"", "--copy-only").strip(), "")
@@ -230,7 +299,7 @@ class VibeFilesTests(unittest.TestCase):
         self.rs = self.tmp / "rs"
         (self.rs / "hooks").mkdir(parents=True)
         shutil.copy2(HOOKS / "sync-rules.py", self.rs / "hooks" / "sync-rules.py")
-        shutil.copy2(HOOKS / "me-sync.py", self.rs / "hooks" / "me-sync.py")  # --copy-only still loads it, to move the old file names
+        shutil.copy2(HOOKS / "me-sync.py", self.rs / "hooks" / "me-sync.py")
         self.home = self.tmp / "home"
         (self.home / ".claude" / "rules" / "rs-ai").mkdir(parents=True)
         self.vibe = self.home / ".vibe"
@@ -273,6 +342,8 @@ class VibeFilesTests(unittest.TestCase):
         self.assertIn("Generated by RS.AI hooks/sync-rules.py", text.splitlines()[0])
         self.assertNotIn("paths:", text)
         self.assertNotIn("rs-ai-source", text)
+        self.assertEqual(text.splitlines()[2], "When a repo's `AGENTS.md` imports files with `@{path}`, read those files "
+                                               "first, unless their text is already in the prompt.")  # Vibe follows no import
         self.assertIn("# Scripts\n\nApplies when you create or edit a file that matches: `**/*.py`, `**/*.sh`.\n\n"
                       "Use Python.", text)
         self.assertIn("# Security\n\nApplies when you create or edit a file that matches: `**/*.cs`.\n", text)
@@ -338,6 +409,22 @@ class VibeFilesTests(unittest.TestCase):
         self.sync()
         self.assertEqual(list(self.vibe.iterdir()), [])
         self.assertFalse((self.home / ".claude" / "rules" / "rs-ai").exists())  # only setup.py makes it
+
+    def test_a_windows_file_is_synced_on_windows_only(self):
+        self.write("me/folders-windows.md", "# Folders\n\nPastes go here.\n")
+        self.write("rules/paths-windows.md", "# Paths\n\nForward slashes.\n")
+        script = self.rs / "hooks" / "sync-rules.py"
+        source = script.read_text(encoding="utf-8")
+        line = 'WINDOWS = os.name == "nt"\n'
+        self.assertIn(line, source)
+        copies = (self.home / ".claude" / "rules" / "rs-me" / "folders-windows.md",
+                  self.home / ".claude" / "rules" / "rs-ai" / "paths-windows.md")
+        for windows in (True, False):  # the second sync also removes the copies of the first
+            script.write_text(source.replace(line, f"WINDOWS = {windows}\n"), encoding="utf-8")
+            self.sync()
+            self.assertEqual([copy.is_file() for copy in copies], [windows, windows])
+            for text in ("Pastes go here.", "Forward slashes."):
+                self.assertEqual(text in self.agents(), windows, text)
 
     def test_paths_without_a_pattern_stops_the_vibe_sync_loudly(self):
         self.write("rules/charts.md", "---\npaths:\n---\n\n# Charts\n")

@@ -1,5 +1,7 @@
 """Tests of scripts/vibe_plan.py, the reader of Vibe's plan usage for the status line, against a fake `vibe-acp`
 (fake_vibe_acp.py), and of the loop's call of it. Every text and number is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import subprocess
@@ -217,6 +219,17 @@ class TimingTests(unittest.TestCase):
             with self.subTest(run=run):
                 self.state["items"]["a"]["vibe"] = run
                 self.assertEqual(self.call(1_800_000_000), 0)
+
+    def test_a_vibe_check_counts_until_it_ends(self):
+        check = self.tmp / "vibe-checks" / "key" / "20270101-0100-build-proof-x"
+        check.mkdir(parents=True)
+        (self.tmp / "vibe-checks" / "key.json").write_text("{}", encoding="utf-8")
+        (check / "pid").write_text("1:1", encoding="utf-8")
+        self.assertTrue(plan.at_work({"items": {}}, str(self.tmp), lambda t: t in self.alive))
+        self.assertFalse(plan.at_work({"items": {}}, str(self.tmp), lambda t: False))
+        (check / "run").mkdir()
+        (check / "run" / "exit.json").write_text("{}", encoding="utf-8")
+        self.assertFalse(plan.at_work({"items": {}}, str(self.tmp), lambda t: t in self.alive))
 
     def test_a_review_round_on_vibe_counts_until_it_ends(self):
         self.state = {"items": {}}

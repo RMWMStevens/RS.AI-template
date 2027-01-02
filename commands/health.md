@@ -63,7 +63,7 @@ A number is given once and never used again. `## Checks` is newest first. `full`
 ## 3. Run order
 1. Read the health file and the project's `README.md`.
 2. **Paste blocks first** (parts `server` and `backups`): show them at once (step 4), so I can paste while the rest runs.
-3. **A worktree of its own** for anything that builds, tests or measures: `git -C "{repo}" fetch`, then `git -C "{repo}" worktree add --detach "{folder of the repo}/( local )/worktrees/{repo name}/health-{yyyyMMdd}" origin/main`. Remove it at the end, and stop the processes you started, by PID.
+3. **A worktree of its own** for anything that builds, tests or measures: `git -C "{repo}" fetch`, then `git -C "{repo}" worktree add --detach "{parent folder of the checkout}/( local )/worktrees/{repo name}/health-{yyyyMMdd}" origin/main` (beside the checkout, never inside it). Remove it at the end, and stop the processes you started, by PID.
 4. **Deep parts:** each a fresh subagent (`general-purpose`, model `opus`, effort `high`), started before the quick checks, with its brief from step 7. Before you report a finding, read its line again at that sha and drop one that does not hold.
 5. **Quick parts** in this chat.
 
@@ -84,8 +84,8 @@ CI, the last 30 days in three periods of 10: `gh run list -R {owner}/{repo} --cr
 
 ### outside
 - `curl -sI` on `http://` and `https://`: the redirect to https, `Strict-Transport-Security`, `Content-Security-Policy`, `X-Content-Type-Options`, framing protection, `Referrer-Policy`, cookie flags.
-- Ports, on my own servers only (behind a proxy, use the server's own address from `## Facts`): `powershell.exe -NoProfile -Command "Test-NetConnection {host} -Port {port}"` for 21, 22, 25, 80, 443, 3306, 5432, 8080, 10000 and the ports in `## Facts`. An open port with no reason in `## Facts` is a finding.
-- Mail: `Resolve-DnsName -Type TXT {domain}` (SPF), `_dmarc.{domain}`, and `{selector}._domainkey.{domain}` for each selector in `## Facts`. A domain that sends no mail needs an SPF and DMARC record that say so.
+- Ports, on my own servers only (behind a proxy, use the server's own address from `## Facts`): `powershell.exe -NoProfile -Command "Test-NetConnection {host} -Port {port}"` (Linux: `nc -zw3 {host} {port}`) for 21, 22, 25, 80, 443, 3306, 5432, 8080, 10000 and the ports in `## Facts`. An open port with no reason in `## Facts` is a finding.
+- Mail: the TXT record (`Resolve-DnsName -Type TXT {name}`, Linux: `host -t TXT {name}`) of `{domain}` (SPF), `_dmarc.{domain}`, and `{selector}._domainkey.{domain}` for each selector in `## Facts`. A domain that sends no mail needs an SPF and DMARC record that say so.
 
 ### server
 From the pasted output: errors and uptime over 30 days; disk, memory, database, photo and log size, and when each fills up at the growth since the last check; each alarm switched on, with an active notification and recent data. An alarm that is off, has no notification or gets no data is a finding.

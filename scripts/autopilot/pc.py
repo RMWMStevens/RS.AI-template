@@ -1,6 +1,7 @@
 """What the autopilot loop reads and does on this PC (docs/autopilot.md → Memory, Priority): free memory, idle time, a
 full-screen program, the programs that run, closing Firefox the normal way, and the priority of a process. Windows only,
 through ctypes; no shell call and no package."""
+import contextlib
 import ctypes
 import os
 import subprocess
@@ -62,31 +63,33 @@ def peak_meter():
     return peak
 
 
+@contextlib.contextmanager
+def _opened(access, pid):
+    """A handle to a process with that access, closed at the end; None when it cannot be opened."""
+    handle = _dll("kernel32", "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)(
+        access, False, pid)
+    try:
+        yield handle
+    finally:
+        if handle:
+            _dll("kernel32", "CloseHandle", wintypes.BOOL, wintypes.HANDLE)(handle)
+
+
 def lower_priority(pid):
     """Sets a process to below-normal priority. Windows gives what it starts from now on the same class, unless the
     starter asks for another one. Raises OSError."""
-    handle = _dll("kernel32", "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)(
-        0x0200, False, pid)  # PROCESS_SET_INFORMATION
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
+    with _opened(0x0200, pid) as handle:  # PROCESS_SET_INFORMATION
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
         set_class = _dll("kernel32", "SetPriorityClass", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD)
         if not set_class(handle, subprocess.BELOW_NORMAL_PRIORITY_CLASS):
             raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        _dll("kernel32", "CloseHandle", wintypes.BOOL, wintypes.HANDLE)(handle)
 
 
 def runs_higher(pid):
     """True for a running process at normal priority or higher; False also when it is gone or cannot be read."""
-    handle = _dll("kernel32", "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)(
-        0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return False
-    try:
-        return _dll("kernel32", "GetPriorityClass", wintypes.DWORD, wintypes.HANDLE)(handle) in HIGHER
-    finally:
-        _dll("kernel32", "CloseHandle", wintypes.BOOL, wintypes.HANDLE)(handle)
+    with _opened(0x1000, pid) as handle:  # PROCESS_QUERY_LIMITED_INFORMATION
+        return bool(handle) and _dll("kernel32", "GetPriorityClass", wintypes.DWORD, wintypes.HANDLE)(handle) in HIGHER
 
 
 def memory():
@@ -98,6 +101,16 @@ def memory():
     return info.PhysicalAvailable * info.PageSize, (info.CommitLimit - info.CommitTotal) * info.PageSize
 
 
+def temp_space():
+    """None: Windows keeps temp files on a disk with everything else, so there is no /tmp that fills by itself."""
+    return None
+
+
+def memory_numbers(folder):
+    """None: the memory log (memory_log.py) is for the computer whose memory is set by hand, which runs Linux."""
+    return None
+
+
 def idle_seconds():
     """Seconds since the last keyboard or mouse input in this Windows session."""
     info = LastInputInfo(cbSize=ctypes.sizeof(LastInputInfo))
@@ -107,30 +120,30 @@ def idle_seconds():
     return ((now - info.dwTime) & 0xFFFFFFFF) / 1000  # both counters wrap after 49 days
 
 
-def full_screen():
-    """True while a full-screen program (a film, a game, a presentation) is in front."""
+def notification_state():
+    """Windows' QUERY_USER_NOTIFICATION_STATE, by its number."""
     state = ctypes.c_int()
     read = _dll("shell32", "SHQueryUserNotificationState", ctypes.c_long, ctypes.POINTER(ctypes.c_int))
     result = read(ctypes.byref(state))
     if result:
         raise ctypes.WinError(result)
-    return state.value in FULL_SCREEN
+    return state.value
+
+
+def full_screen():
+    """True while a full-screen program (a film, a game, a presentation) is in front."""
+    return notification_state() in FULL_SCREEN
 
 
 def _image_path(pid):
     """The path of a process's program; "" when it cannot be read."""
-    kernel32 = ctypes.WinDLL("kernel32")
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return ""
-    try:
-        path, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-        if not kernel32.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, path, ctypes.byref(size)):
+    with _opened(0x1000, pid) as handle:  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
             return ""
-        return path.value
-    finally:
-        kernel32.CloseHandle(wintypes.HANDLE(handle))
+        query = _dll("kernel32", "QueryFullProcessImageNameW", wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD,
+                     wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+        path, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        return path.value if query(handle, 0, path, ctypes.byref(size)) else ""
 
 
 def process_images():

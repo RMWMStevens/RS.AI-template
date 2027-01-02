@@ -1,8 +1,9 @@
-"""Vibe's plan usage for the status line and for balancing builds: the text that Vibe's `/usage` shows, read through `vibe-acp` (ACP: JSON-RPC, one
-message per line, on stdin and stdout) and saved as `usage.vibe.json` in the autopilot's folder. It asks no model and
-reads no token: Vibe signs itself in. The autopilot's loop starts it while a Vibe run is at work, and reads it before a
-build is placed when the last reading is a day old (docs/autopilot.md, The Vibe builder). `scripts/statusline.py` shows
-what it saved.
+"""Vibe's plan usage for the status line, `autopilot.py status` and balancing builds: the text that Vibe's `/usage`
+shows, read through `vibe-acp` (ACP: JSON-RPC, one message per line, on stdin and stdout) and saved as `usage.vibe.json`
+in the autopilot's folder. It asks no model and reads no token: Vibe signs itself in. The autopilot's loop starts it
+while a Vibe run is at work. `autopilot.py status` reads it again when the last reading is over an hour old, and the loop
+reads it before a build is placed when the last reading is a day old (docs/autopilot.md, The Vibe builder).
+`scripts/statusline.py` shows what it saved.
 
     python vibe_plan.py [--folder <autopilot folder>] [--quiet]
 
@@ -155,8 +156,9 @@ def window(percent, reset):
 
 def parse(text, now=None):
     """{'month': {'percent': n, 'resets': epoch}, 'week': {...}} from the text of `/usage`, the week only when Vibe prints
-    it, a reset only when it names one (the week's is a local time; the month's is a date only, read as local midnight). A text with no month percentage is a ReadFailed with its
-    first line: not signed in, no plan, or Vibe could not read it."""
+    it, a reset only when it names one (the week's is a local time; the month's is a date only, read as local midnight).
+    A text with no month percentage is a ReadFailed with its first line: not signed in, no plan, or Vibe could not read
+    it."""
     month = MONTH.search(text)
     if not month:
         raise ReadFailed((text.strip().splitlines() or ["/usage gave no text"])[0][:200])
@@ -185,12 +187,18 @@ def read_usage(folder, limit=TIME_LIMIT):
 
 
 def at_work(state, folder, alive):
-    """True while a Vibe run goes on: a step of a Vibe stage (not the checks alone or a Claude review), or a round of
-    `autopilot.py review` that is on Vibe. `alive` says whether a process token is still running."""
+    """True while a Vibe run goes on: a step of a Vibe stage (not the checks alone or a Claude review), a run of
+    `autopilot.py vibe-check` (also of a Claude stage), or a round of `autopilot.py review` that is on Vibe. `alive` says
+    whether a process token is still running."""
     for item in state.get("items", {}).values():
         run = item.get("vibe") or {}
         if run.get("phase") != "checks" and not (run.get("last") or {}).get("claude") and alive(run.get("pid")):
             return True
+    for check in Path(folder, "vibe-checks").glob("*/*"):  # {key}/{run}, as scripts/autopilot/vibe_checks.py lays them out
+        if not (check / "run" / "exit.json").is_file():
+            with contextlib.suppress(OSError, ValueError):
+                if alive((check / "pid").read_text(encoding="utf-8").strip()):
+                    return True
     try:
         with os.scandir(os.path.join(folder, "reviews")) as entries:
             reviews = [e.path for e in entries if e.is_dir()]

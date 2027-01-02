@@ -5,8 +5,10 @@ Usage:
     python scripts/mine-chats.py yyyy-mm-dd   since that date
 
 The last run is the "Last run: yyyy-mm-dd" line in ~/.rs-ai/inbox.md. Chats come from the
-projects/ folder in ~/.claude, or in the folder CLAUDE_CONFIG_DIR names. Subagent transcripts
-are left out. Each chat prints as a block on stdout, and a count goes to stderr.
+projects/ folder in ~/.claude, or in the folder CLAUDE_CONFIG_DIR names. Subagent transcripts,
+prompts sent through the SDK, test prompts and the prompts that the RS Autopilot sends to its chats and reviews
+are left out. Each chat
+prints as a block on stdout, and a count goes to stderr.
 """
 from __future__ import annotations
 
@@ -32,6 +34,11 @@ MACHINE_STARTS = (
     "<task-notification",
     "<command-name",
 )
+# How the prompts typed to test Claude Code itself start
+TEST_OPENINGS = ("First run this Bash command", "Load the PushNotification")
+# How a prompt of scripts/autopilot/autopilot_body.py starts: one for a stage of an item, or one for a review.
+STAGES = "design|build|change|ask|fix|screens"
+AUTOPILOT_PROMPT = re.compile(rf"Autopilot, .+? \((?:{STAGES})\): |Review branch `[^`]+` \(worktree `")
 
 
 def start_date(argv: list) -> datetime.date:
@@ -76,12 +83,19 @@ def typed_text(entry: object) -> str:
     origin = entry.get("origin")
     if isinstance(origin, dict) and origin.get("kind") != "human":
         return ""
+    if entry.get("promptSource") == "sdk":
+        return ""
     message = entry.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, list):
         content = "\n".join(str(part.get("text") or "") for part in content
                             if isinstance(part, dict) and part.get("type") == "text")
-    if not isinstance(content, str) or content.lstrip().startswith(MACHINE_STARTS):
+    if not isinstance(content, str):
+        return ""
+    start = content.lstrip()
+    if start.rstrip() == "Reply with OK." or start.startswith(TEST_OPENINGS):
+        return ""
+    if start.startswith(MACHINE_STARTS) or AUTOPILOT_PROMPT.match(start):
         return ""
     text = clean(content)
     return "" if text == "[pasted]" else text
@@ -95,9 +109,10 @@ def local_time(stamp: object) -> datetime.datetime | None:
         return None
 
 
-def read_chat(path: Path, since: datetime.date) -> list:
-    """Returns the (time, text) pairs typed in one transcript since the start date."""
-    messages = []
+def read_chat(path: Path, since: datetime.date) -> tuple:
+    """Returns the (time, text) pairs typed in one transcript since the start date, and the number of lines that may
+    hold one and cannot be read."""
+    messages, unread = [], 0
     with path.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
             if '"user"' not in line:  # cannot be a user entry, so do not parse it
@@ -105,28 +120,32 @@ def read_chat(path: Path, since: datetime.date) -> list:
             try:
                 entry = json.loads(line)
             except ValueError:
+                unread += line.endswith("\n")  # without it: the line a running chat is still writing
                 continue
             text = typed_text(entry)
             if not text:
                 continue
             when = local_time(entry.get("timestamp"))
+            unread += not when
             if when and when.date() >= since:
                 messages.append((when, text))
-    return messages
+    return messages, unread
 
 
-def find_chats(since: datetime.date) -> list:
-    """Returns (path, suffix function, messages) per chat, the chat that started first at the top."""
+def find_chats(since: datetime.date) -> tuple:
+    """Returns (path, suffix function, messages) per chat, the chat that started first at the top, and the number of
+    lines that cannot be read."""
     files = [(path, suffix) for folder, suffix in transcript_folders() for path in folder.glob("*/*.jsonl")]
-    chats = []
+    chats, unread = [], 0
     # Sorted by path, so chats with the same first time always come in the same order.
     for path, suffix in sorted(files, key=lambda item: item[0]):
         if datetime.date.fromtimestamp(path.stat().st_mtime) < since:
             continue  # not written since the start date
-        messages = read_chat(path, since)
+        messages, missed = read_chat(path, since)
+        unread += missed
         if messages:
             chats.append((path, suffix, messages))
-    return sorted(chats, key=lambda chat: chat[2][0][0])
+    return sorted(chats, key=lambda chat: chat[2][0][0]), unread
 
 
 def main() -> None:
@@ -136,7 +155,8 @@ def main() -> None:
     since = start_date(sys.argv)
     seen = set()  # a resumed or forked chat repeats messages, with the same times
     total = shown = repeats = 0
-    for path, suffix, messages in find_chats(since):
+    chats, unread = find_chats(since)
+    for path, suffix, messages in chats:
         new = []
         for message in messages:
             if message in seen:
@@ -153,6 +173,8 @@ def main() -> None:
         total += len(new)
         shown += 1
     left_out = f" ({repeats} repeats from resumed or forked chats left out)" if repeats else ""
+    if unread:
+        left_out += f"; {unread} line{'' if unread == 1 else 's'} that cannot be read (format changed?)"
     print(f"{total} messages in {shown} chats since {since.isoformat()}{left_out}", file=sys.stderr)
 
 

@@ -1,15 +1,19 @@
 """Tests of scripts/chat_cleanup.py, which removes old background chats for the autopilot, and of the loop's call of it. A
 stand-in takes the place of `claude rm`; the chats, repos and commits are synthetic, in a temp folder (git needs files)."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 import test_autopilot as base
 from git_fixture import remove_tree  # noqa: E402  test_autopilot put hooks/tests on the path
@@ -141,6 +145,133 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(self.clean()["kept"], {})
         self.assertEqual(self.removed, [(".claude", "aaaaaaa1")])
 
+    def own_commit(self, bare):
+        """A commit on a new branch of the bare repo `bare`, which no other repo has."""
+        tree = subprocess.run(["git", "-C", str(bare), "mktree"], input=b"", check=True, capture_output=True).stdout.decode().strip()
+        made = subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-C", str(bare), "commit-tree",
+                               "-m", "only here", tree], check=True, capture_output=True).stdout.decode().strip()
+        self.git(bare, "update-ref", "refs/heads/own", made)
+
+    def bare_clone(self, source, chat, *args):
+        """A chat named `chat` with a bare clone of `source`."""
+        bare = self.chat(chat) / "tmp" / "copy.git"
+        self.git(self.tmp, "clone", "-q", *(args or ["--bare"]), str(source), str(bare))
+        return bare
+
+    def test_a_chat_with_a_bare_repo_whose_commits_may_be_nowhere_else_stays(self):
+        source = self.repo(self.tmp / "source")
+        self.own_commit(self.bare_clone(source, "aaaaaaa1"))
+        broken = self.bare_clone(source, "aaaaaaa2")
+        self.own_commit(broken)
+        (broken / "config").write_text("[core\n", encoding="utf-8")
+        self.bare_clone(source, "aaaaaaa3")  # untouched: it has no remote-tracking ref that says the commits are saved
+        self.bare_clone(source, "aaaaaaa4", "--mirror")
+        self.age(self.first / "jobs")
+        kept = self.clean()["kept"]
+        self.assertEqual(sorted(kept), ["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4"])
+        self.assertIn("on no remote", kept["aaaaaaa1"])
+        self.assertIn("git config failed", kept["aaaaaaa2"])
+        self.assertEqual(self.removed, [])
+
+    def test_a_bare_repo_that_is_test_data_or_has_no_commit_of_its_own_holds_nothing(self):
+        source = self.repo(self.tmp / "source")
+        empty = self.chat("aaaaaaa1") / "tmp" / "empty.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(empty))
+        loose = self.bare_clone(source, "aaaaaaa2")
+        self.git(loose, "remote", "remove", "origin")
+        inside = self.chat("aaaaaaa3")
+        origin = self.repo(inside / "tmp" / "origin")
+        self.git(self.tmp, "clone", "-q", "--bare", str(origin), str(inside / "tmp" / "copy.git"))
+        self.own_commit(inside / "tmp" / "copy.git")
+        fetched = self.chat("aaaaaaa4") / "tmp" / "fetched.git"
+        self.git(self.tmp, "init", "-q", "--bare", str(fetched))
+        self.git(fetched, "remote", "add", "origin", str(source))
+        self.git(fetched, "fetch", "-q", "origin")
+        self.age(self.first / "jobs")
+        self.assertEqual(self.clean()["kept"], {})
+        self.assertEqual(len(self.removed), 4)
+
+    def test_a_shorter_age_takes_a_chat_that_was_idle_that_long(self):
+        self.chat("aaaaaaa1", days=0.6)
+        self.chat("aaaaaaa2", days=0.4)
+        self.assertEqual((self.clean()["removed"], self.clean(hours=12)["removed"]), (0, 1))
+        self.assertEqual(self.removed, [(".claude", "aaaaaaa1")])
+
+    def dead_link(self, chat, text):
+        """A folder in the chat `chat` whose `.git` is a file that holds `text`."""
+        folder = self.first / "jobs" / chat / "tmp" / "made"
+        folder.mkdir()
+        (folder / ".git").write_text(text, encoding="utf-8")
+        self.age(self.first / "jobs" / chat)
+
+    def test_a_dead_git_link_inside_the_chat_or_an_empty_one_holds_nothing(self):
+        for name in ("aaaaaaa1", "aaaaaaa2", "aaaaaaa3"):
+            self.chat(name)
+        self.dead_link("aaaaaaa1", "gitdir: elsewhere\n")
+        self.dead_link("aaaaaaa2", "")
+        gone = self.first / "jobs" / "aaaaaaa3" / "tmp" / "project" / ".git" / "worktrees" / "made"
+        self.dead_link("aaaaaaa3", f"gitdir: {gone}\n")
+        self.assertEqual(self.clean()["kept"], {})
+        self.assertEqual(len(self.removed), 3)
+
+    def test_a_git_link_that_may_lead_to_work_keeps_the_chat(self):
+        for name in ("aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4"):
+            self.chat(name)
+        self.dead_link("aaaaaaa1", f"gitdir: {self.tmp / 'unmounted' / 'repo'}\n")  # gone, but outside the chat
+        self.dead_link("aaaaaaa2", "gitdir: ../../../../unmounted\n")
+        self.dead_link("aaaaaaa3", "not a git link\n")
+        broken = self.repo(self.first / "jobs" / "aaaaaaa4" / "tmp" / "made")
+        (broken / ".git" / "config").write_text("[core\n", encoding="utf-8")
+        self.age(self.first / "jobs" / "aaaaaaa4")
+        kept = self.clean()["kept"]
+        self.assertEqual((sorted(kept), self.removed), (["aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4"], []))
+        self.assertTrue(all("git config failed" in why for why in kept.values()), kept)
+
+    def test_a_repo_that_pytest_made_holds_nothing(self):
+        source = self.repo(self.tmp / "source")
+        for name, folder in (("aaaaaaa1", "pytest-of-agent"), ("aaaaaaa2", "not-pytest-of-agent")):
+            copy = self.chat(name) / "tmp" / folder / "pytest-0" / "copy"
+            self.git(self.tmp, "clone", "-q", str(source), str(copy))
+            (copy / "new.txt").write_text("new", encoding="utf-8")
+        self.age(self.first / "jobs")
+        self.assertEqual(list(self.clean()["kept"]), ["aaaaaaa2"])
+        self.assertEqual(self.removed, [(".claude", "aaaaaaa1")])
+
+    def test_a_chat_with_a_folder_that_lost_its_write_right_still_goes(self):
+        folder = self.chat("aaaaaaa1") / "tmp" / "plugin" / "hooks"
+        folder.mkdir(parents=True)
+        (folder / "a.py").write_text("x", encoding="utf-8")
+        self.age(self.first / "jobs")
+        for path in (folder, folder.parent):
+            os.chmod(path, 0o555)
+
+        def plain_rm(args, timeout, env=None, flags=0):  # as `claude rm`: it gives no folder its write right back
+            try:
+                shutil.rmtree(self.first / "jobs" / args[2])
+            except OSError as e:
+                return 1, "", str(e)
+            return 0, "", ""
+
+        with unittest.mock.patch.object(cc, "run", plain_rm):
+            result = self.clean()
+        self.assertEqual((result["removed"], result["kept"]), (1, {}))
+
+    def test_a_chat_folder_that_is_a_link_stays_and_keeps_its_rights(self):
+        outside, linked = self.tmp / "outside", self.first / "jobs" / "aaaaaaa1"
+        self.chat("aaaaaaa1").rename(outside)
+        if os.name == "nt":  # a junction needs no right of its own, as a symlink does there
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(linked))
+        else:
+            linked.symlink_to(outside)
+        os.chmod(outside / "tmp", 0o555)
+        self.addCleanup(os.chmod, outside / "tmp", 0o755)
+        before = [os.stat(p).st_mode for p in (outside, outside / "tmp")]
+        self.assertEqual(self.clean()["kept"], {"aaaaaaa1": cc.LINKED})
+        self.assertEqual(cc.remove(self.claude, str(self.first), linked), cc.LINKED)  # `remove` refuses a link by itself too
+        self.assertEqual(self.removed, [])
+        self.assertEqual([os.stat(p).st_mode for p in (outside, outside / "tmp")], before)
+
     def test_a_refusal_is_told_with_its_reason(self):
         self.chat("aaaaaaa1")
         self.chat("aaaaaaa2")
@@ -188,12 +319,15 @@ class CleanupTests(unittest.TestCase):
 
 class LoopTests(unittest.TestCase):
     def setUp(self):
-        self.spawned, self.running, self.result = [], False, {}
+        self.spawned, self.running, self.result, self.free = [], False, {}, 100
         patch = unittest.mock.patch.multiple(
             ap, spawn_detached=lambda args, log_file: (self.spawned.append(args), ("7:1", True))[1],
             pid_alive=lambda tok: bool(tok) and self.running, load_json=lambda path, default: self.result or default)
         patch.start()
         self.addCleanup(patch.stop)
+        disk = unittest.mock.patch("shutil.disk_usage", lambda path: SimpleNamespace(free=self.free * 2**30))
+        disk.start()
+        self.addCleanup(disk.stop)
         self.state = {"items": {}, "pending": [], "reported": {}, "inbox": []}
 
     def later(self, hours):
@@ -211,6 +345,56 @@ class LoopTests(unittest.TestCase):
         self.running = False
         base.CLEAN_CHATS(self.state)
         self.assertEqual(len(self.spawned), 2)
+
+    def hours(self):
+        """The `--hours` of each clean-up that started, None for one without."""
+        return [a[a.index("--hours") + 1] if "--hours" in a else None for a in self.spawned]
+
+    def test_low_disk_space_starts_a_run_with_the_short_age_at_once_then_each_hour(self):
+        base.CLEAN_CHATS(self.state)
+        self.free = 9
+        self.running = True
+        self.later(0)
+        self.assertEqual(self.hours(), [None])  # not beside a run that is at work
+        self.running = False
+        base.CLEAN_CHATS(self.state)
+        self.later(0.5)
+        self.assertEqual(self.hours(), [None, "12"])
+        self.later(1)
+        self.assertEqual(self.hours(), [None, "12", "12"])
+        self.free = 11
+        self.later(2)
+        self.assertEqual(len(self.spawned), 3)  # not low: once a day again
+
+    def test_space_that_stays_low_after_the_short_run_is_told_once(self):
+        self.free = 9
+        base.CLEAN_CHATS(self.state)
+        self.assertEqual(self.state["inbox"], [])  # the run has not had its chance yet
+        for free in (9, 9, 11, 9, 9):  # 11 GB is not low, but no recovery either
+            self.free = free
+            self.later(2)
+        self.assertEqual([e["kind"] for e in self.state["inbox"]], ["NOTE"])
+        self.assertIn("9.0 GB", self.state["inbox"][0]["text"])
+
+    def test_space_that_gets_low_again_later_is_told_only_after_the_next_run(self):
+        for free in (9, 11, 9):  # the run frees up to 11 GB, and hours later it is 9 GB again
+            self.free = free
+            self.later(6) if self.spawned else base.CLEAN_CHATS(self.state)
+        self.assertEqual((len(self.spawned), self.state["inbox"]), (2, []))
+        base.CLEAN_CHATS(self.state)
+        self.assertEqual(len(self.state["inbox"]), 1)
+
+    def test_after_space_came_back_low_space_is_cleaned_first_and_told_again(self):
+        self.free = 9
+        base.CLEAN_CHATS(self.state)
+        self.later(0.1)
+        self.free = 20
+        base.CLEAN_CHATS(self.state)
+        self.free = 9
+        base.CLEAN_CHATS(self.state)
+        self.assertEqual((len(self.spawned), len(self.state["inbox"])), (2, 1))
+        self.later(0.1)
+        self.assertEqual(len(self.state["inbox"]), 2)
 
     def test_each_problem_is_told_once_until_a_run_without_it(self):
         refused, no_path = {"rm": "one chat stays"}, {"path": "claude is not on PATH"}

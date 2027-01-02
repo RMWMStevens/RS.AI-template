@@ -190,7 +190,7 @@ def refusal(item_dir, repo, base, head, readme):
 
 
 def note_problem(note, readme):
-    """What a design note's `Screens:` part under `## Feature` misses, or "" (R8)."""
+    """What a design note's `Screens:` part under `## Feature` misses, or ""."""
     if not readme or screen_setting(read(readme))[0]:
         return ""
     part = FEATURE_PART.search(read(note))

@@ -4,8 +4,14 @@ PreToolUse check for Write and Edit: blocks C# that declares an anonymous HTTP t
 Passes a health check file, and a line marked with `// anonymous-ok: <reason>` on it or just above.
 """
 import json
+import os
 import re
 import sys
+
+HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+if HOOK_DIR not in sys.path:
+    sys.path.insert(0, HOOK_DIR)  # `python -I` leaves the script's folder out
+from cs_code import code_of  # noqa: E402
 
 OPT_OUT = re.compile(r"anonymous-ok:\s*\S")
 HEALTH = re.compile(r"health(?!care)", re.IGNORECASE)
@@ -17,8 +23,7 @@ def open_lines(text):
     previous = ""
     for number, line in enumerate(text.split("\n"), 1):
         if (
-            "AuthorizationLevel.Anonymous" in line
-            and not line.lstrip().startswith("//")
+            "AuthorizationLevel.Anonymous" in code_of(line)
             and not OPT_OUT.search(line)
             and not OPT_OUT.search(previous)
         ):
@@ -36,7 +41,7 @@ def main():
         return 0
     tool_input = data.get("tool_input", {})
     path = tool_input.get("file_path", "")
-    if not path.endswith(".cs") or HEALTH.search(path.replace("\\", "/").rsplit("/", 1)[-1]):
+    if not path.lower().endswith(".cs") or HEALTH.search(path.replace("\\", "/").rsplit("/", 1)[-1]):
         return 0
     found = open_lines(tool_input.get("content") or tool_input.get("new_string") or "")
     if not found:
@@ -50,6 +55,7 @@ def main():
         *(f"  Line {number}: {line}" for number, line in found),
         "Fix: use AuthorizationLevel.Function at minimum.",
         "If anonymous access is on purpose, add `// anonymous-ok: <reason>` on the same line or the line above.",
+        "For an Edit, include the marker in the submitted replacement text; surrounding file text is not read.",
     ]
     print("\n".join(report), file=sys.stderr)
     return 2

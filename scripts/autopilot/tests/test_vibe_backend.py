@@ -1,5 +1,7 @@
 """Tests of the autopilot's Vibe builder (R24 to R32): the loop drives a fake `vibe` (fake_vibe.py) in a real temporary git
 repo, with `gh` and the Claude review faked. Every file and name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import csv
 import fnmatch
@@ -17,7 +19,7 @@ import unittest.mock
 from pathlib import Path
 
 import test_autopilot as base
-from test_vibe_run import fake_bin, git, make_clone  # it also puts hooks/tests on the path and turns git maintenance off
+from test_vibe_run import fake_bin, git, make_clone, write_guard  # it also puts hooks/tests on the path and turns git maintenance off
 from git_fixture import copy_repos, remove_tree  # noqa: E402
 
 ap = base.ap
@@ -49,8 +51,7 @@ class VibeBackendTests(unittest.TestCase):
         self.setUp()
 
     def setUp(self):
-        for folder in (ap.HOME, ap.ITEMS, ap.NOTES):  # test_autopilot's tearDownModule removes them when its tests ended first
-            os.makedirs(folder, exist_ok=True)
+        base.make_folders()
         self.tmp = Path(tempfile.mkdtemp(prefix="vibe-backend-"))
         copy_repos(self.template, self.tmp)
         self.clone = self.tmp / "repo"
@@ -86,6 +87,7 @@ class VibeBackendTests(unittest.TestCase):
         Path(ap.INBOX).write_text("Last run: never\nPC: testpc\n", encoding="utf-8")
         env = patch_env = {"VIBE_BIN": str(fake_bin(self.tmp)), "FAKE_VIBE_LOG": str(self.log), "FAKE_VIBE_PLAN": str(self.plan_file),
                            "MISTRAL_API_KEY": "synthetic-key", "VIBE_HOME": str(self.tmp / "vibe-home")}
+        write_guard(self.tmp / "vibe-home")
         p = unittest.mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
@@ -112,7 +114,7 @@ class VibeBackendTests(unittest.TestCase):
             self.gh.append(args)
             if args[1:3] == ["pr", "create"] and getattr(self, "create_error", None):
                 return 1, "", self.create_error
-            if args[1:3] == ["pr", "edit"] and getattr(self, "edit_fails", 0) > 0:
+            if args[1:4] == ["api", "-X", "PATCH"] and getattr(self, "edit_fails", 0) > 0:
                 self.edit_fails -= 1
                 return 1, "", "HTTP 502"
             return (0, "https://github.com/o/r/pull/7", "") if args[1:3] == ["pr", "create"] else (0, "", "")
@@ -122,7 +124,12 @@ class VibeBackendTests(unittest.TestCase):
         self.plan_file.write_text(json.dumps(entries), encoding="utf-8")
 
     def report(self, text, usd=1.5):
-        self.claude_reports.append({"result": text, "total_cost_usd": usd, "modelUsage": {"claude-opus-5-5": {"costUSD": usd, "outputTokens": 40000}}})
+        """A round-1 review result with all token fields and a duration, whose kinds add up to its own $ (opus-5-5 at
+        4/20/0.20 per million: new text $0.54, re-read $0.06, output $0.90)."""
+        self.claude_reports.append({"result": text, "total_cost_usd": usd, "duration_ms": 120_000, "modelUsage": {
+            "claude-opus-5-5": {"costUSD": usd, "inputTokens": 100_000, "cacheReadInputTokens": 300_000,
+                                "outputTokens": 45_000, "cacheCreationEphemeral5mInputTokens": 20_000,
+                                "cacheCreationEphemeral1hInputTokens": 5_000, "thinkingTokens": 5_000}}})
 
     def build_step(self, **claims):
         return {"sh": step("commit", "a.txt") + " && " + step("result", self.dir, *[f"{k}={v}" for k, v in claims.items()])}
@@ -331,7 +338,7 @@ class VibeBackendTests(unittest.TestCase):
         self.assertIn("Builder checks", state["inbox"][0]["text"])
         self.assertIn("next design", state["inbox"][0]["text"])
 
-    def test_a_build_that_starts_on_claude_in_a_vibe_repo_reports_a_sonnet_build_line_with_its_cause(self):
+    def test_a_build_that_starts_on_claude_in_a_vibe_repo_logs_its_sonnet_build_line_with_the_cause(self):
         state = {"items": {}, "pending": [], "reported": {}, "inbox": [], "vibe": {}}
         base_item = {"key": "k", "title": "t", "repo": self.repo, "note": str(self.note)}
         os.makedirs(os.path.dirname(ap.item_file("k", "item.json")), exist_ok=True)
@@ -341,19 +348,20 @@ class VibeBackendTests(unittest.TestCase):
                  ({**base_item, "builder": "claude", "builderWhy": "an earlier Vibe failover (crash, at fix)"}, {},
                   "the build runs on Claude, not Vibe: an earlier Vibe failover (crash, at fix)"),
                  ({**base_item, "builder": "claude", "failover": failover}, {}, "Vibe failed over (limit, at build)"),
-                 (base_item, {}, "item's note"),
+                 (base_item, {}, "design stage or the `/rs:autopilot` chat"),
                  (base_item, paused, "paused")]
         self.note.write_text("# N\n\nBuilder: claude: a data migration\n", encoding="utf-8")
         for item, extra, text in cases:
             state["inbox"].clear()
             state["reported"].clear()
             state.update({"vibe": {}, **extra})
+            logged = base.MEMORY.read(ap.LOG) or ""
             with unittest.mock.patch.object(ap, "claude_bg", return_value={"id": "c1"}):
                 self.assertTrue(ap.start_stage(state, dict(item), "build"))
-            self.assertEqual(self.kinds(state), ["SONNET BUILD"], text)
-            self.assertTrue(state["inbox"][0]["text"].startswith(f"{ap.label(base_item)}: the build runs on Claude, not Vibe: "),
-                            state["inbox"][0]["text"])
-            self.assertIn(text, state["inbox"][0]["text"])
+            self.assertEqual(self.kinds(state), [], text)
+            line = (base.MEMORY.read(ap.LOG) or "")[len(logged):]
+            self.assertIn(f"REPORT SONNET BUILD {ap.label(base_item)}: the build runs on Claude, not Vibe: ", line)
+            self.assertIn(text, line)
         state["inbox"].clear()
         state["vibe"] = {}
         update = {**base_item, "update": True, "from": "change", "builder": "claude"}  # an update carries `builder` from its entry
@@ -419,9 +427,10 @@ class VibeBackendTests(unittest.TestCase):
         item = self.drive(state)
         self.assertEqual(item["stage"], "ready", state["inbox"])
         self.assertEqual(item["vibe"]["pr"], "https://github.com/o/r/pull/7")
-        edits = [a for a in self.gh if a[1:3] == ["pr", "edit"]]  # the text is made current
+        edits = [a for a in self.gh if a[1:4] == ["api", "-X", "PATCH"]]  # the text is made current
         self.assertEqual(len(edits), 1)
-        self.assertTrue("--title" in edits[0] and edits[0][-1].endswith("pr-body.md"), edits[0])
+        self.assertEqual(edits[0][4], "repos/o/r/pulls/7")
+        self.assertTrue(f"title={self.title}" in edits[0] and edits[0][-1].endswith("pr-body.md"), edits[0])
         self.assertIn("took over the draft PR", base.MEMORY.read(ap.LOG))
 
     def test_a_failed_text_edit_of_a_taken_over_pr_is_tried_again(self):
@@ -432,7 +441,7 @@ class VibeBackendTests(unittest.TestCase):
         state = self.start()
         item = self.drive(state)
         self.assertEqual(item["stage"], "ready", state["inbox"])
-        self.assertEqual(len([a for a in self.gh if a[1:3] == ["pr", "edit"]]), 2)  # the failed one and the retry
+        self.assertEqual(len([a for a in self.gh if a[1:4] == ["api", "-X", "PATCH"]]), 2)  # the failed one and the retry
         self.assertEqual(item["vibe"]["pr"], "https://github.com/o/r/pull/7")
 
     def test_a_build_goes_through_review_rounds_and_ends_published_with_the_result_the_merge_rule_reads(self):
@@ -447,7 +456,7 @@ class VibeBackendTests(unittest.TestCase):
         head = git(Path(item["vibe"]["worktree"]), "rev-parse", "HEAD")
         self.assertEqual((res["stage"], res["published"], res["reviewClean"], res["reviewFindings"], res["draftBecause"]),
                          ("build", True, head, 1, ""))
-        self.assertEqual(res["watchOut"], ["Before the merge: set X"])
+        self.assertEqual(res["watchOut"], ["Check X"])
         self.assertEqual(res["afterMerge"], ["run Y"])
         self.assertEqual(res["pr"], "https://github.com/o/r/pull/7")
         self.assertEqual(git(self.clone, "rev-parse", f"origin/{res['branch']}"), head, "the loop pushed the branch")
@@ -510,6 +519,39 @@ class VibeBackendTests(unittest.TestCase):
             item = self.drive(state)
         self.assertEqual(item["stage"], "ready", state["inbox"])
         self.assertEqual(len(self.log.read_text().splitlines()), 2, "the build and the one screens run")
+
+    def test_a_vibe_check_without_a_good_run_gives_vibe_one_more_run_and_then_holds_until_it_is_left_out(self):
+        path = ap.vibe_checks().path(ap.HOME, self.key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ap.save_json(path, {"runs": [{"name": "live", "refused": "the week is used up"}]})
+        self.addCleanup(ap.forget_checks, self.key)
+        self.plan(self.build_step(), {"final": "cannot run it"}, {"final": "left it out"})
+        self.report(CLEAN)
+        state = self.start()
+        item = self.drive(state)
+        self.assertIn("no good run of the Vibe check `live`", item["held"])
+        self.assertNotIn("pr ready", [" ".join(a[1:3]) for a in self.gh])
+        data = ap.vibe_checks().load(ap.HOME, self.key)
+        data["runs"].append({"name": "live", "skip": True})
+        ap.save_json(path, data)
+        item.pop("held")
+        self.assertTrue(ap.vibe_resume(state, item, "leave it out"))
+        item = self.drive(state)
+        self.assertEqual(item["stage"], "ready", state["inbox"])
+        self.assertIn("pr ready", [" ".join(a[1:3]) for a in self.gh])
+
+    def test_a_vibe_check_after_a_review_that_ended_on_its_last_fix_starts_no_new_review(self):
+        path = ap.vibe_checks().path(ap.HOME, self.key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ap.save_json(path, {"runs": [{"name": "live", "refused": "the week is used up"}]})
+        self.addCleanup(ap.forget_checks, self.key)
+        second ="# Review of feature at abc\n## Findings\n" + self.finding("\U0001f535")
+        self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": second}, {"sh": step("commit", "c.txt")},
+                  {"final": "cannot run it"})
+        self.report(FINDING)
+        item = self.drive(self.start())
+        self.assertIn("no good run of the Vibe check `live`", item.get("held") or "")
+        self.assertEqual(item["vibe"]["round"], 2)
 
     def test_an_answer_to_a_hold_before_publishing_gives_vibe_one_more_run_with_it(self):
         self.refuse_screens("", "stale pictures", "stale pictures")
@@ -668,12 +710,63 @@ class VibeBackendTests(unittest.TestCase):
         self.assertIn("made no commit", item["held"])
         self.assertEqual(self.gh, [], "nothing pushed, no PR")
 
+    @unittest.skipIf(os.name == "nt", "ensure-dotnet runs only on Linux")
+    def test_a_post_vibe_install_failure_retries_only_checks_and_processes_the_saved_commit(self):
+        installer = self.tmp / "ensure-dotnet"
+        installer.write_text("""#!/bin/bash
+        count=$(cat "$COUNT" 2>/dev/null || echo 0)
+        count=$((count + 1)); echo "$count" >"$COUNT"
+        echo "ensure $count $(git -C "$1" rev-parse HEAD)" >>"$ORDER"
+        if [ "$count" -eq 2 ]; then echo boom >&2; exit 1; fi
+        """, encoding="utf-8")
+        installer.chmod(0o755)
+        count, order = self.tmp / "count.txt", self.tmp / "order.txt"
+        self.plan(self.build_step())
+        self.report(CLEAN)
+        with unittest.mock.patch.object(ap, "vibe_dotnet_args", lambda item: ["--ensure-dotnet", str(installer)]), \
+                unittest.mock.patch.dict(os.environ, {"COUNT": str(count), "ORDER": str(order)}):
+            state = self.start()
+            item = self.drive(state)
+            self.assertIn("the SDK its global.json pins could not be installed", item["held"])
+            build_run = item["vibe"]["run"]
+            copies = Path(build_run)
+            self.assertTrue((copies / "session").is_dir(), "the failed installer kept the output copies")
+            (copies / "subagents").mkdir()
+            head = git(item["vibe"]["worktree"], "rev-parse", "HEAD")
+            self.assertEqual(git(item["vibe"]["worktree"], "log", "-1", "--format=%s"), "add a.txt")
+            self.assertEqual(len(self.log.read_text().splitlines()), 1, "the build ran once")
+            item.pop("held")
+            self.assertTrue(ap.vibe_resume(state, item, "retry"))
+            item = self.drive(state)
+        self.assertEqual(item["stage"], "ready", item.get("reason") or item.get("held"))
+        self.assertEqual(len(self.log.read_text().splitlines()), 1, "the retry started no second Vibe session")
+        self.assertEqual(count.read_text(encoding="utf-8").strip(), "3")
+        lines = order.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line.split()[1] for line in lines], ["1", "2", "3"])
+        self.assertEqual([line.split()[2] for line in lines[1:]], [head, head], "the retry added no commit")
+        self.assertNotEqual(lines[0].split()[2], head, "the first installer ran before Vibe committed")
+        self.assertEqual(self.spawned[1]["args"][3], "checks")
+        saved = json.loads(Path(build_run, "exit.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["kind"], saved["exit"], saved["checks"]["ok"]), ("ok", 0, True))
+        self.assertTrue(Path(build_run, "final.md").is_file())
+        self.assertFalse((copies / "session").exists())
+        self.assertFalse((copies / "subagents").exists())
+
     def test_a_fix_run_that_writes_its_own_watch_out_keeps_the_builds_before_the_merge_step(self):
         fix = {"sh": step("commit", "b.txt") + " && " + step("watch", self.dir, "new one")}
-        self.plan(self.build_step(), fix, {"final": CLEAN})
+        self.plan(self.build_step(hold=1), fix, {"final": CLEAN})
         self.report(FINDING)
         item = self.drive(self.start())
         self.assertEqual(item["vibe"]["claims"]["watchOut"], ["Before the merge: set X", "new one"])
+
+    def test_a_step_of_yours_leaves_the_pr_a_draft(self):
+        self.fake.prs["https://github.com/o/r/pull/7"]["isDraft"] = True  # as the loop opened it
+        self.plan(self.build_step(hold=1), {"final": CLEAN})
+        self.report(CLEAN)
+        item = self.drive(self.start())
+        res = json.loads(ap.read(ap.item_file(self.key, "result.json")))
+        self.assertEqual((item["stage"], res["published"], res["heldDraft"]), ("ready", False, True))
+        self.assertEqual([a for a in self.gh if a[1:3] == ["pr", "ready"]], [])
 
     def test_a_fix_run_with_no_commit_runs_once_more_then_holds_and_an_answer_goes_on(self):
         self.plan(self.build_step(), {}, {}, {})
@@ -702,6 +795,7 @@ class VibeBackendTests(unittest.TestCase):
         self.report(f"# Review of feature at abc\n## Findings\n### 1. 🟡 · Screens · `{screens}:1` · introduced: yes\nThe reason is not true → correct it.\n")
         item = self.drive(self.start())
         self.assertEqual((item["stage"], item.get("held"), item["vibe"]["round"]), ("ready", None, 1))
+        self.assertFalse(item["vibe"]["fixChecks"])  # the run commits nothing, so it runs no checks of its own
 
     def test_a_code_finding_at_an_absolute_path_inside_the_worktree_still_holds_without_a_commit(self):
         """An absolute path inside the worktree is a code finding: a run that commits nothing still holds."""
@@ -752,7 +846,7 @@ class VibeBackendTests(unittest.TestCase):
         item["pr"], self.edit_fails = url, 1  # the PR was there before the run wrote its text
         item = self.drive(state)
         self.assertEqual(item["stage"], "ready", state["inbox"])
-        self.assertEqual([a[1:3] for a in self.gh], [["pr", "edit"], ["pr", "edit"], ["pr", "ready"]])
+        self.assertEqual([a[1:3] for a in self.gh], [["api", "-X"], ["api", "-X"], ["pr", "ready"]])
 
     def test_a_change_sets_the_pr_text_only_when_the_run_changed_it(self):
         url = "https://github.com/o/r/pull/7"
@@ -763,7 +857,8 @@ class VibeBackendTests(unittest.TestCase):
         self.assertEqual(self.gh, [])
         ap.write(ap.item_file(self.key, "pr-body.md"), "New text.")
         ap.push_body(item)
-        self.assertEqual([a[1:4] for a in self.gh], [["pr", "edit", url]])
+        self.assertEqual(self.gh, [["gh", "api", "-X", "PATCH", "repos/o/r/pulls/7", "-F",
+                                    f"body=@{ap.item_file(self.key, 'pr-body.md')}"]])
 
     def test_the_reviewer_gets_the_pr_text_as_a_file_and_a_vibe_review_is_told_not_to_run_gh(self):
         self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": CLEAN})
@@ -772,8 +867,10 @@ class VibeBackendTests(unittest.TestCase):
         claude = next(s for s in self.spawned if s["args"][0] == "claude")["args"][1]
         vibe = next(s["args"] for s in self.spawned if "--readonly" in s["args"])
         brief = Path(vibe[vibe.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        self.assertIn("/pr-body.md`: review it as the PR text", claude)  # round 1
+        self.assertIn("The PR's text is not part of this round", brief)  # round 2
+        self.assertNotIn("pr-body.md", brief)
         for text in (claude, brief):
-            self.assertIn("/pr-body.md`: review it as the PR text", text)
             self.assertIn("end each Seen nearby item with ` · small` or ` · major`", text)
         for text in ("Do not run `gh`", "Do not run the full build or all tests", "do not open those files, unless this branch", "## Few calls"):
             self.assertIn(text, brief)
@@ -894,7 +991,7 @@ class VibeBackendTests(unittest.TestCase):
         self.assertEqual((rounds, res["published"], res["draftBecause"]), (4, True, ""))
 
     def test_a_finding_still_open_after_round_5_goes_to_a_claude_change_chat(self):
-        plan = [self.build_step(), {"sh": step("commit", "b.txt")}]
+        plan = [self.build_step(hold=1), {"sh": step("commit", "b.txt")}]
         for n in range(3):
             plan += [{"final": self.AGAIN}, {"sh": step("commit", f"c{n}.txt")}]
         self.plan(*plan, {"final": self.AGAIN})
@@ -908,6 +1005,8 @@ class VibeBackendTests(unittest.TestCase):
         findings = ap.read(ap.item_file(self.key, "open-findings.md"))
         for text in ("`a.txt:1`", "Before the merge: set X", "- run Y"):  # the build's steps go to the new chat
             self.assertIn(text, findings)
+        read_to = json.loads(ap.read(ap.item_file(self.key, "result.old.json")))["reviewedTo"]
+        self.assertIn(read_to[:12], entry["request"], "the new chat is told what the last Vibe round read")
         self.assertNotIn("pr ready", [" ".join(a[1:3]) for a in self.gh])
 
     def test_a_finding_that_came_back_in_round_2_and_is_gone_in_round_3_publishes_the_pr(self):
@@ -933,10 +1032,10 @@ class VibeBackendTests(unittest.TestCase):
     def test_the_brief_reads_an_earlier_finding_that_has_no_round_number(self):
         """A state.json written before findings got a `round` key holds plain parser dicts without it."""
         item = {"key": self.key, "note": None}
-        v = {"worktree": "C:/w", "branch": "b", "base": "main", "pr": None}
+        v = {"worktree": str(self.clone), "branch": "b", "base": "main", "pr": None}  # a real repo: the brief lists the range's files
         old = {"n": 1, "sev": "🟡", "section": "Reliability", "file": "a.py", "line": 1,
                "introduced": True, "size": "small", "text": "It can fail", "again": False}
-        brief = ap.review_brief(item, v, 2, "a" * 40, previous=[old])
+        brief = ap.review_brief(item, v, 2, git(self.clone, "rev-parse", "HEAD"), previous=[old])
         self.assertIn("round ?", brief)
         self.assertIn("It can fail", brief)
 
@@ -1093,7 +1192,7 @@ class VibeBackendTests(unittest.TestCase):
         self.report(text)
         item = self.drive(self.start())
         self.assertEqual(len(self.log.read_text().splitlines()), 2)
-        self.assertEqual([" ".join(a[1:3]) for a in self.gh], ["pr create", "pr edit", "pr ready"])
+        self.assertEqual([" ".join(a[1:3]) for a in self.gh], ["pr create", "api -X", "pr ready"])
         self.assertEqual(item["stage"], "ready")
 
     # --- cost: R31 ---
@@ -1111,6 +1210,11 @@ class VibeBackendTests(unittest.TestCase):
                          ("list-price estimate", "3.00", "2.40", "0.30", "build", "1"))
         review = next(r for r in rows if r["stage"] == "review")
         self.assertEqual((review["usd"], review["account"]), ("1.50", "primary"))
+        self.assertEqual({k: review[k] for k in ("in_m", "cached_m", "out_m", "cache5m_m", "cache1h_m", "thinking_m",
+                                                 "minutes", "new_usd", "reread_usd", "out_usd")},
+                         {"in_m": "0.100000", "cached_m": "0.300000", "out_m": "0.045000", "cache5m_m": "0.020000",
+                          "cache1h_m": "0.005000", "thinking_m": "0.005000", "minutes": "2.0", "new_usd": "0.54",
+                          "reread_usd": "0.06", "out_usd": "0.90"})
 
     def test_old_cost_lines_still_parse_and_a_file_with_no_vibe_row_keeps_its_columns(self):
         line = "2026-12-01 10:00:00 repo-x: chat abcd1234 cost build $5.00 (claude-sonnet-5-5 $5.00 1.00M out), 4 findings in its first review"
@@ -1125,11 +1229,12 @@ class VibeBackendTests(unittest.TestCase):
 
     # --- failover: R29, R30 ---
 
-    def test_each_failure_kind_queues_the_stage_again_at_the_front_on_claude_loudly(self):
+    def test_each_failure_kind_queues_the_stage_again_at_the_front_on_claude(self):
         for mode, kind in (("signin", "signin"), ("402", "402"), ("limit", "limit"), ("crash", "crash")):
             with self.subTest(mode):
                 self.setUp_again()
                 self.plan({"mode": mode})
+                logged = base.MEMORY.read(ap.LOG) or ""
                 state = self.start()
                 other = {"key": "other", "title": "Other", "repo": self.repo}
                 state["pending"].append(other)
@@ -1139,10 +1244,26 @@ class VibeBackendTests(unittest.TestCase):
                 self.assertEqual((first["key"], first["builder"], first["from"]), (self.key, "claude", "build"))
                 self.assertEqual(first["failover"]["kind"], kind)
                 self.assertEqual(state["pending"][1]["key"], "other")
-                self.assertEqual(self.kinds(state), ["FAILOVER"])
-                self.assertIn(f"({kind}:", state["inbox"][0]["text"])
+                self.assertEqual(self.kinds(state), [])
+                line = (base.MEMORY.read(ap.LOG) or "")[len(logged):]
+                self.assertIn("REPORT FAILOVER", line)
+                self.assertIn(f"({kind}:", line)
                 self.assertEqual(state["vibe"][self.repo]["failovers"], 1)
                 self.assertIn("RS Autopilot: Vibe failed at build", self.note.read_text(encoding="utf-8"))
+
+    def test_a_step_refused_for_the_repos_vibe_files_goes_to_claude_and_is_no_step_to_the_pause(self):
+        build = self.build_step()
+        build["sh"] += " && " + step("plant", ".vibe/config.toml")  # ignored by git, so the build run itself ends well
+        self.plan(build)
+        self.report(FINDING)
+        logged = base.MEMORY.read(ap.LOG) or ""
+        state = self.start()
+        self.drive(state)
+        entry = state["pending"][0]
+        self.assertEqual((entry["builder"], entry["from"], entry["failover"]["kind"]), ("claude", "change", "project-files"))
+        self.assertIn("fix1", entry["request"])
+        self.assertIn("(project-files:", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
+        self.assertEqual(state["vibe"][self.repo].get("failovers", 0), 0)
 
     def test_a_step_at_its_price_limit_is_held_and_an_answer_lets_the_same_run_go_on(self):
         self.plan({"mode": "price"}, self.build_step())
@@ -1209,10 +1330,12 @@ class VibeBackendTests(unittest.TestCase):
                 fresh = {"at": time.time(), "week": {"percent": percent, "resets": time.time() + 3600}}
                 plan = types.SimpleNamespace(read_usage=lambda folder: ap.write(usage, json.dumps(fresh)))
                 self.plan({"mode": "week"})
+                logged = base.MEMORY.read(ap.LOG) or ""
                 state = self.start()
                 with unittest.mock.patch.object(ap, "load_module", lambda n, p: plan if n == "vibe_plan" else real(n, p)):
                     self.drive(state)
-                self.assertEqual(self.kinds(state), ["FAILOVER"])
+                self.assertEqual(self.kinds(state), [])
+                self.assertIn("REPORT FAILOVER", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
                 self.assertEqual(state["vibe"][self.repo].get("failovers", 0), failovers)
 
     def setUp_again(self):
@@ -1247,9 +1370,12 @@ class VibeBackendTests(unittest.TestCase):
         self.plan(self.build_step(), {"mode": "limit"})
         self.report(FINDING)
         state = self.start()
+        old = ap.item_file(self.key, "result.old.json")
+        ap.save_json(old, {"reviewedTo": "a1b2c3d4"})  # of the stage before this one
         self.drive(state)
         entry = state["pending"][0]
         self.assertEqual((entry["from"], entry["pr"], entry["builder"]), ("change", "https://github.com/o/r/pull/7", "claude"))
+        self.assertFalse(os.path.exists(old), "Vibe's rounds read further: the new chat is not told an older head")
         self.assertIn("fix1", entry["request"])
         self.assertIn("Vibe failed at fix1", self.note.read_text(encoding="utf-8"))
         rows = self.cost_rows()
@@ -1260,9 +1386,11 @@ class VibeBackendTests(unittest.TestCase):
         self.plan({"mode": "crash"})
         state["pending"].append({"key": self.key, "title": self.title, "repo": self.repo, "note": str(self.note), "from": "build"})
         ap.start_next(state)
+        logged = base.MEMORY.read(ap.LOG) or ""
         self.drive(state)
         self.assertTrue(state["vibe"][self.repo]["paused"])
-        self.assertEqual(self.kinds(state), ["FAILOVER", "PAUSED"])
+        self.assertEqual(self.kinds(state), ["PAUSED"])
+        self.assertIn("REPORT FAILOVER", (base.MEMORY.read(ap.LOG) or "")[len(logged):])
         item = {"key": "k", "title": "t", "repo": self.repo}
         self.assertEqual(ap.builder_of(state, item, "build"), "claude")
         # a stage that ends well resets the count
@@ -1493,6 +1621,64 @@ class VibeBackendTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(ap.item_file(self.key, "result.json")).read_text())["draftBecause"], "")
         self.assertEqual(item["stage"], "ready")
 
+    def test_a_vibe_check_asks_for_the_head_once(self):
+        self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": CLEAN})
+        self.report(FINDING)
+        state = self.start()
+        real_git, asked, per_check = ap.git, [], []
+
+        def counted_git(repo, *args, **kwargs):
+            if args == ("rev-parse", "HEAD"):
+                asked.append(repo)
+            return real_git(repo, *args, **kwargs)
+
+        with unittest.mock.patch.object(ap, "git", counted_git):
+            for _ in range(20):
+                item = state["items"][self.key]
+                if item["stage"] not in ap.ACTIVE:
+                    break
+                asked.clear()
+                ap.vibe_check(state, item, False)
+                per_check.append(len(asked))
+        self.assertEqual(state["items"][self.key]["stage"], "ready")
+        self.assertEqual(max(per_check), 1, per_check)
+        self.assertIsNone(ap._heads)  # outside a check, each call asks git
+
+    def test_a_git_failure_in_vibe_fixed_retries_the_step_and_not_the_publish(self):
+        """The prompt is built before the state changes: when its git call fails, the next tick starts the review."""
+        self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": CLEAN})
+        self.report(FINDING)
+        state = self.start()
+        item = state["items"][self.key]
+        for _ in range(10):  # the ticks to the ended fix run: the build, round 1 on Claude, the fix run itself
+            if item["vibe"]["phase"].startswith("fix"):
+                break
+            ap.vibe_check(state, item, False)
+        v = item["vibe"]
+        self.assertEqual(v["phase"], "fix1")
+        reviewed, round_before = v["reviewed"], v["round"]
+        real_git, calls = ap.git, []
+
+        def flaky_git(repo, *args, **kwargs):
+            if args[:2] == ("diff", "--name-only"):
+                calls.append(args)
+                if len(calls) == 1:
+                    return 1, "", "synthetic git failure"
+            return real_git(repo, *args, **kwargs)
+
+        with unittest.mock.patch.object(ap, "git", flaky_git):
+            ap.vibe_check(state, item, False)  # vibe_fixed: the brief's git call fails inside reviewer_prompt
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((v["round"], v["reviewed"], v["phase"]), (round_before, reviewed, "fix1"))
+        self.assertNotEqual(item.get("stage"), "ready")  # the unreviewed head is not published
+        ap.vibe_check(state, item, False)  # the next tick: git works again, the review starts
+        self.assertEqual((v["phase"], v["round"]), ("review2", 2))
+        self.assertEqual(v["reviewed"], git(v["worktree"], "rev-parse", "HEAD"))
+        item = self.drive(state)
+        self.assertEqual(item["stage"], "ready")
+        result = json.loads(Path(ap.item_file(self.key, "result.json")).read_text(encoding="utf-8"))
+        self.assertEqual(result["reviewClean"], v["reviewed"])  # the published head is the reviewed one
+
     def test_a_run_that_stops_to_ask_with_failing_checks_asks_instead_of_stopping(self):
         self.readme.write_text("Lokale map: `repo`\n\nBuilder checks: exit 1\n", encoding="utf-8")
         self.plan({"sh": step("ask", self.dir)})
@@ -1500,6 +1686,354 @@ class VibeBackendTests(unittest.TestCase):
         item = self.drive(state)
         self.assertTrue(item.get("asking"))
         self.assertEqual(self.kinds(state), ["QUESTIONS"])
+
+    def github_body(self):
+        """GitHub holds the PR text the loop last wrote, unless a test sets another body."""
+        real = self.fake.gh_pr
+        ap.gh_pr = lambda url, fields=None: {"body": ap.read(ap.item_file(self.key, "pr-body.md")), **real(url, fields)}
+
+    def prompts(self):
+        return [Path(s["args"][s["args"].index("--prompt-file") + 1]).read_text(encoding="utf-8")
+                for s in self.spawned if "--readonly" in s["args"] and "--prompt-file" in s["args"]]
+
+    def test_the_pr_text_check_runs_after_the_last_round_and_its_findings_are_fixed_once(self):
+        self.github_body()
+        both = self.PR_BODY + self.finding("🔴", file="b.txt")
+        self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": CLEAN}, {"final": both}, {})
+        self.report(FINDING)
+        item = self.drive(self.start())
+        res = json.loads(Path(ap.item_file(self.key, "result.json")).read_text(encoding="utf-8"))
+        self.assertEqual((item["stage"], item["vibe"]["round"]), ("ready", 2), item.get("held"))
+        self.assertEqual(len(self.log.read_text().splitlines()), 5)  # build, fix1, review2, the check, its fix
+        self.assertEqual(sum("PR text check, after the last round" in p for p in self.prompts()), 1)
+        self.assertIn("b.txt"," ".join(res["watchOut"]), "a code finding of the check is for me: no run follows it")
+
+    def test_the_pr_text_check_is_skipped_when_neither_head_nor_text_changed(self):
+        self.github_body()
+        self.plan(self.build_step())
+        self.report(CLEAN)
+        item = self.drive(self.start())
+        self.assertEqual(item["stage"], "ready", item.get("held"))
+        self.assertTrue(ap.read(ap.item_file(self.key, "pr-body.md")).strip(), "a PR with no text would be skipped anyway")
+        self.assertFalse([p for p in self.prompts() if "PR text check, after the last round" in p])
+
+    def test_the_pr_text_check_runs_when_only_the_text_changed(self):
+        self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+        self.plan(self.build_step(), {"final": CLEAN})
+        self.report(CLEAN)
+        item = self.drive(self.start())
+        self.assertEqual(item["stage"], "ready", item.get("held"))
+        self.assertEqual(sum("PR text check, after the last round" in p for p in self.prompts()), 1)
+
+    def push_fails(self, err):
+        real_git, pushes = ap.git, []
+
+        def git_(repo, *args, **kwargs):
+            if args[:1] == ("push",):
+                pushes.append(args)
+                return 1, "", err
+            return real_git(repo, *args, **kwargs)
+
+        patch = unittest.mock.patch.object(ap, "git", git_)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return pushes
+
+    def test_a_push_refused_over_a_workflow_file_stops_the_stage_at_the_first_try(self):
+        pushes = self.push_fails(" ! [remote rejected] x -> x (refusing to allow a Personal Access Token to create or update "
+                                 "workflow `.github/workflows/ci.yml` without `workflow` scope)")
+        self.plan(self.build_step())
+        item = self.drive(self.start())
+        self.assertEqual((item["stage"], len(pushes)), ("stopped", 1))
+        self.assertIn(f"{self.note.stem}.patch", item["reason"])
+
+    def test_another_push_error_still_gets_three_tries(self):
+        pushes = self.push_fails("remote: Internal Server Error")
+        self.plan(self.build_step())
+        item = self.drive(self.start())
+        self.assertEqual((item["stage"] != "stopped", bool(item.get("held")), len(pushes)), (True, True, 3))
+
+    def test_the_checks_line_is_read_again_and_the_stored_one_kept_when_it_is_gone(self):
+        item = {"repo": self.repo, "vibe": {"checks": "exit 0"}}
+        self.readme.write_text("Lokale map: `repo`\n\nBuilder checks: exit 5\n", encoding="utf-8")
+        self.assertEqual(ap.launch_checks(item), "exit 5")
+        self.readme.write_text("Lokale map: `repo`\n", encoding="utf-8")
+        self.assertEqual(ap.launch_checks(item), "exit 0")
+
+    def test_a_run_gets_the_checks_line_as_it_is_now(self):
+        self.plan(self.build_step(), {"sh": step("commit", "b.txt")}, {"final": CLEAN})
+        self.report(FINDING)
+        state = self.start()
+        self.readme.write_text("Lokale map: `repo`\n\nBuilder checks: exit 0 && echo new\n", encoding="utf-8")
+        self.drive(state)
+        passed = [s["args"][s["args"].index("--checks") + 1] for s in self.spawned if "--checks" in s["args"]]
+        self.assertEqual((passed[0], passed[-1]), ("exit 0", "exit 0 && echo new"))
+
+    def commit_lines(self, name, n, first="0"):
+        (self.clone / name).write_text("".join(f"{line}\n" for line in [first, *range(1, n)]), encoding="utf-8")
+        git(self.clone, "add", name)
+        git(self.clone, "commit", "-q", "-m", f"change {name}")
+        return git(self.clone, "rev-parse", "HEAD")
+
+    def late_branch(self):
+        """A branch with one reviewed commit that changed `shared.txt`, a file `main` has too. Returns that commit."""
+        self.commit_lines("shared.txt", 20)
+        git(self.clone, "push", "-q", "origin", "HEAD:main")  # `first_round` fetches
+        git(self.clone, "switch", "-q", "-c", "late")
+        return self.commit_lines("shared.txt", 20, first="branch")
+
+    def first_round(self, since, stage="change"):
+        item = {"chat": {"stage": stage}, "earlierReview": {"head": since},
+                "vibe": {"worktree": str(self.clone), "base": "main"}}
+        return ap.first_round(item, git(self.clone, "rev-parse", "HEAD"))
+
+    def main_moves(self, name, n, first="0"):
+        """A commit on `main` that the branch then merges."""
+        git(self.clone, "switch", "-q", "main")
+        self.commit_lines(name, n, first=first)
+        git(self.clone, "push", "-q", "origin", "HEAD:main")
+        git(self.clone, "switch", "-q", "late")
+
+    def test_a_late_change_starts_at_round_2_and_over_100_lines_is_big(self):
+        since = self.late_branch()
+        self.commit_lines("new.txt", 100)
+        self.assertEqual(self.first_round(since), (2, since, False))
+        git(self.clone, "reset", "-q", "--hard", since)
+        self.commit_lines("new.txt", 101)
+        self.assertEqual(self.first_round(since), (2, since, True))
+        self.assertEqual(self.first_round(since, stage="build"), (1, None, False))
+        self.assertEqual(self.first_round(None), (1, None, False), "no finished review is known")
+
+    def test_a_late_change_whose_reviewed_head_left_the_history_starts_at_round_1(self):
+        since = self.late_branch()
+        git(self.clone, "commit", "-q", "--amend", "-m", "rewritten")
+        self.assertEqual(self.first_round(since), (1, None, False))
+
+    def test_a_clean_merge_of_main_adds_no_lines_and_no_round_1(self):
+        since = self.late_branch()
+        self.main_moves("other.txt", 500)
+        git(self.clone, "merge", "-q", "--no-edit", "main")
+        self.commit_lines("new.txt", 3)
+        self.assertEqual(self.first_round(since), (2, since, False))
+
+    def test_a_merge_with_over_100_lines_in_the_branchs_files_starts_at_round_1(self):
+        for added, expected in ((100, 2), (101, 1)):
+            with self.subTest(added=added):
+                self.fresh()
+                since = self.late_branch()
+                self.main_moves("shared.txt", 20 + added)
+                git(self.clone, "merge", "-q", "--no-edit", "main")
+                self.assertEqual(self.first_round(since)[0], expected)
+
+    def test_a_merge_with_a_conflict_starts_at_round_1(self):
+        since = self.late_branch()
+        self.main_moves("shared.txt", 20, first="main")
+        subprocess.run(["git", "-C", str(self.clone), "merge", "-q", "main"], capture_output=True, check=False)
+        self.commit_lines("shared.txt", 20, first="both")
+        self.assertEqual(self.first_round(since), (1, None, False))
+
+    def late_review(self, since):
+        """What `vibe_first_review` starts for a change stage whose last review finished at `since`."""
+        item = {"key": self.key, "chat": {"stage": "change"}, "earlierReview": {"head": since, "findings": 3},
+                "vibe": {"worktree": str(self.clone), "base": "main", "round": 0}}
+        calls = []
+        with unittest.mock.patch.multiple(
+                ap, review_hold=lambda *a: None, note_line=lambda *a: None,
+                reviewer_prompt=lambda item, v, n, head, since=None, previous=None: f"since {since}",
+                vibe_launch=lambda item, phase, prompt, **k: calls.append((phase, prompt)),
+                claude_review_launch=lambda state, item, head: calls.append(("claude", head)),
+                vibe_end_review=lambda state, item: calls.append(("end", item["vibe"]["reviewed"]))):
+            ap.vibe_first_review({}, item)
+        return calls, item["vibe"]
+
+    def test_a_small_late_change_is_reviewed_on_vibe_and_a_big_one_on_claude(self):
+        since = self.late_branch()
+        self.commit_lines("new.txt", 5)
+        calls, v = self.late_review(since)
+        self.assertEqual((calls, v["round"]), ([("review2", f"since {since}")], 2))
+        head = self.commit_lines("big.txt", 101)
+        self.assertEqual(self.late_review(since)[0], [("claude", head)])
+
+    def test_a_conflict_that_main_resolved_in_its_own_merge_is_not_the_branchs(self):
+        since = self.late_branch()
+        git(self.clone, "switch", "-q", "main")
+        git(self.clone, "switch", "-q", "-c", "theirs")
+        self.commit_lines("other.txt", 5, first="theirs")
+        git(self.clone, "switch", "-q", "main")
+        self.commit_lines("other.txt", 5, first="main")
+        subprocess.run(["git", "-C", str(self.clone), "merge", "-q", "theirs"], capture_output=True, check=False)
+        self.commit_lines("other.txt", 5, first="both")
+        git(self.clone, "push", "-q", "origin", "HEAD:main")
+        git(self.clone, "switch", "-q", "late")
+        git(self.clone, "merge", "-q", "--no-edit", "main")
+        self.commit_lines("new.txt", 3)
+        self.assertEqual(self.first_round(since), (2, since, False))
+
+    def test_a_file_with_a_letter_outside_ascii_counts_too(self):
+        self.commit_lines("caf\u00e9.txt", 20)
+        git(self.clone, "push", "-q", "origin", "HEAD:main")
+        git(self.clone, "switch", "-q", "-c", "late")
+        since = self.commit_lines("caf\u00e9.txt", 20, first="branch")
+        self.main_moves("caf\u00e9.txt", 121)
+        git(self.clone, "merge", "-q", "--no-edit", "main")
+        self.assertEqual(self.first_round(since)[0], 1)
+
+    def test_a_git_failure_is_not_read_as_no_commit_of_its_own(self):
+        since = self.late_branch()
+        self.commit_lines("new.txt", 5)
+        real_git = ap.git
+
+        def broken(repo, *args, **kwargs):
+            if args[:2] == ("rev-list", "--no-merges"):
+                return 128, "", "synthetic git failure"
+            return real_git(repo, *args, **kwargs)
+
+        with unittest.mock.patch.object(ap, "git", broken), self.assertRaises(RuntimeError):
+            self.late_review(since)
+
+    def test_a_big_late_change_runs_its_round_2_as_a_claude_review(self):
+        since = self.late_branch()
+        head = self.commit_lines("big.txt", 101)
+        item = {"key": self.key, "title": self.title, "chat": {"stage": "change"}, "earlierReview": {"head": since},
+                "vibe": {"worktree": str(self.clone), "base": "main", "branch": "late", "runs": 0,
+                         "pr": "https://github.com/o/r/pull/7"}}
+        self.report(CLEAN)
+        ap.claude_review_launch({}, item, head)
+        v = item["vibe"]
+        self.assertEqual((v["phase"], v["round"], v["reviewed"]), ("review2", 2, head))
+        brief = self.spawned[-1]["args"][1]
+        self.assertIn("Round 2 of 3", brief)
+        self.assertIn(since, brief)
+        self.assertNotIn("textRead", v, "the PR text is not read in a later round")
+
+    def text_fix_fails(self, step_):
+        """A PR text check that names a finding, then a fix run that goes as `step_` says."""
+        self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+        self.plan(self.build_step(), {"final": self.PR_BODY}, step_)
+        self.report(CLEAN)
+        state = self.start()
+        return state, self.drive(state)
+
+    def test_a_failed_fix_of_the_pr_text_publishes_and_names_what_is_open(self):
+        state, item = self.text_fix_fails({"mode": "crash"})
+        res = json.loads(Path(ap.item_file(self.key, "result.json")).read_text(encoding="utf-8"))
+        self.assertEqual((item["stage"], item.get("held"), res["published"]), ("ready", None, True), state["inbox"])
+        said = " ".join(res["watchOut"])
+        self.assertIn("The fix of the PR text did not finish", said)
+        self.assertIn("`pr-body.md:23`: Wrong word.", said)
+
+    def test_a_long_open_finding_of_the_pr_text_is_named_whole(self):
+        self.PR_BODY = self.PR_BODY + "Why. " * 100 + "The proposed fix, at the end.\n"
+        self.text_fix_fails({"mode": "crash"})
+        res = json.loads(Path(ap.item_file(self.key, "result.json")).read_text(encoding="utf-8"))
+        self.assertIn("The proposed fix, at the end.", " ".join(res["watchOut"]))
+        whole = ap.named([{"sev": "\U0001f7e1", "file": "PR text", "line": None, "text": "Two\nlines."}])
+        self.assertEqual(whole, "\U0001f7e1 `PR text`: Two lines.")
+
+    def test_a_failed_fix_of_the_pr_text_that_left_changes_fails_over(self):
+        for sh in ("echo x > loose.txt", step("commit", "unread.txt")):
+            with self.subTest(sh=sh):
+                self.fresh()
+                state, _ = self.text_fix_fails({"mode": "crash", "sh": sh})
+                self.assertEqual(state["pending"][0]["failover"]["kind"], "crash", state["inbox"])
+
+    def test_a_fix_of_the_pr_text_that_committed_code_is_not_published(self):
+        state, item = self.text_fix_fails({"sh": step("commit", "unread.txt")})  # a run that ends well
+        self.assertEqual(item["stage"], "stopped", state["inbox"])
+        self.assertIn("no review read", item["reason"])
+        self.assertFalse(os.path.exists(ap.item_file(self.key, "result.json")))
+        self.assert_not_published()
+
+    def assert_not_published(self):
+        self.assertEqual([a[1:3] for a in self.gh if a[1:3] == ["pr", "ready"]], [], "not published")
+
+    def test_a_failed_git_status_is_not_read_as_changed_code(self):
+        self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+        self.plan(self.build_step(), {"final": CLEAN})
+        self.report(CLEAN)
+        state = self.start()
+        item = state["items"][self.key]
+        for _ in range(10):
+            if item["vibe"]["phase"] == "reviewtext":
+                break
+            ap.vibe_check(state, item, False)
+        real_git = ap.git
+
+        def broken(repo, *args, **kwargs):
+            if args[:2] == ("status", "--porcelain"):
+                return 128, "", "index file corrupt"
+            return real_git(repo, *args, **kwargs)
+
+        with unittest.mock.patch.object(ap, "git", broken):
+            ap.vibe_check(state, item, False)
+        self.assertNotIn(item["stage"], ("stopped", "ready"), item.get("reason"))
+        self.assert_not_published()
+
+    def test_a_commit_before_a_restart_is_seen_after_the_step_ran_again(self):
+        self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+        self.plan(self.build_step(), {"final": CLEAN}, {"final": CLEAN})
+        self.report(CLEAN)
+        state = self.start()
+        item = state["items"][self.key]
+        for _ in range(10):
+            if item["vibe"]["phase"] == "reviewtext":
+                break
+            ap.vibe_check(state, item, False)
+        worktree = Path(item["vibe"]["worktree"])
+        (worktree / "unread.txt").write_text("x\n", encoding="utf-8")
+        git(worktree, "add", "unread.txt")
+        git(worktree, "commit", "-q", "-m", "unread")
+        os.remove(os.path.join(item["vibe"]["run"], "exit.json"))
+        ap.vibe_check(state, item, True)  # the PC restarted: the same step once more, which ends well
+        self.drive(state)
+        self.assertEqual(item["stage"], "stopped", state["inbox"])
+        self.assert_not_published()
+
+    def test_a_pr_text_step_with_no_exit_json_holds_nothing_only_when_it_left_the_code(self):
+        for phase, changed in ((p, c) for p in ("reviewtext", "fixtext") for c in (None, "file", "commit")):
+            with self.subTest(phase=phase, changed=changed):
+                self.fresh()
+                self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+                self.plan(self.build_step(), {"final": self.PR_BODY if phase == "fixtext" else CLEAN}, {})
+                self.report(CLEAN)
+                state = self.start()
+                item = state["items"][self.key]
+                for _ in range(10):
+                    if item["vibe"]["phase"] == phase:
+                        break
+                    ap.vibe_check(state, item, False)
+                if changed:
+                    worktree = Path(item["vibe"]["worktree"])
+                    (worktree / "loose.txt").write_text("x\n", encoding="utf-8")
+                    if changed == "commit":
+                        git(worktree, "add", "loose.txt")
+                        git(worktree, "commit", "-q", "-m", "unread")
+                os.remove(os.path.join(item["vibe"]["run"], "exit.json"))
+                ap.vibe_check(state, item, False)
+                if changed:
+                    self.assertEqual(state["pending"][0]["failover"]["kind"], "crash", state["inbox"])
+                    self.assert_not_published()
+                else:
+                    self.assertEqual((item["stage"], item.get("held")), ("ready", None), state["inbox"])
+
+    def test_a_pr_text_check_that_does_not_finish_holds_nothing(self):
+        for steps in ([{"mode": "crash"}], [{"mode": "402"}], [{"final": "no report"}, {"final": "still none"}]):
+            with self.subTest(steps=steps):
+                self.fresh()
+                self.fake.prs["https://github.com/o/r/pull/7"]["body"] = "Edited on GitHub."
+                self.plan(self.build_step(), *steps)
+                self.report(CLEAN)
+                state = self.start()
+                item = self.drive(state)
+                res = json.loads(Path(ap.item_file(self.key, "result.json")).read_text(encoding="utf-8"))
+                self.assertEqual((item["stage"], item.get("held"), res["published"]), ("ready", None, True), state["inbox"])
+                self.assertIn("PR text did not finish", " ".join(res["watchOut"]))
+                self.assertFalse(state["pending"], "no Claude chat over the PR text")
+
+    def test_a_change_with_no_commit_of_its_own_runs_no_round_and_keeps_the_findings(self):
+        since = self.late_branch()
+        calls, v = self.late_review(since)
+        self.assertEqual((calls, v["firstFindings"]), ([("end", since)], 3))
 
     def test_a_build_that_leaves_changes_uncommitted_is_stopped(self):
         self.plan({"sh": "echo x > loose.txt && " + step("result", self.dir)})
@@ -1742,14 +2276,19 @@ class VibeBackendTests(unittest.TestCase):
         self.assertFalse(os.path.exists(ap.item_file(self.key, "vibe-result.json")))
 
     def test_the_review_flags_deny_every_spelling_that_writes_or_starts_a_program(self):
-        flags = ap.claude_review_flags("opus")
+        flags = ap.claude_review_flags("opus", self.repo)
+        # A `claude.cmd` on Windows runs through cmd.exe, which breaks an argument with a quote at its `|`
+        self.assertFalse([f for f in flags if '"' in f])
         rules = flags[flags.index("--disallowedTools") + 1].split(",")
         denied = lambda c: any(fnmatch.fnmatchcase(c, r[len("Bash("):-1]) for r in rules)
-        for c in ("git grep -Oecho x", "git grep -nOecho x", "git grep x -nOecho", "git grep --op=echo x",
-                  "git grep --open-files-in-pager x", "git diff HEAD --output=f"):
+        for c in ("git diff HEAD --output=f", "git log --out=f", "git show HEAD --output=f"):
             self.assertTrue(denied(c), c)
-        for c in ("git grep -n def", "git grep def X-Original", "git diff HEAD~1"):
+        for c in ("git grep -n TODO", "git grep def X-Original", "git diff HEAD~1"):
             self.assertFalse(denied(c), c)
+        # `git grep -O` is the shell hook's, which comes with the flags and is on by the review's environment
+        settings = json.loads(Path(flags[flags.index("--settings") + 1]).read_text(encoding="utf-8"))
+        self.assertEqual(settings["hooks"]["PreToolUse"], [ap.check_hook("Bash|PowerShell", "shell")])
+        self.assertEqual(ap.review_env(ap.PRIMARY)["RS_REVIEW_RUN"], "1")
 
 
 if __name__ == "__main__":

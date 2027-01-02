@@ -5,6 +5,8 @@ paths:
   - "**/*.tsx"
   - "**/*.js"
   - "**/*.jsx"
+  - "**/*.mjs"
+  - "**/*.cjs"
   - "**/*.py"
   - "**/*.ps1"
   - "**/*.bicep"
@@ -17,7 +19,7 @@ paths:
 - Say why where a later reader might "correct" the code and break it.
 - Never: change history, issue or PR numbers, commented-out code (a hook catches the obvious cases).
 - Code makes sense on its own: no mention of Claude, its notes folder or local tools.
-- Wording: the writing-style guardrail.
+- Use short, everyday words and one idea per sentence. Start with `Returns` by default; use `Yields` only for an iterator that uses `yield`.
 
 ## Naming and files
 

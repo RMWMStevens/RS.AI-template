@@ -8,16 +8,17 @@ argument-hint: "[note file, issue number or short description]"
 Input: $ARGUMENTS
 
 - It is a note file, a GitHub issue number or a short description. With none, ask me which note.
-- A paragraph after it about where plan changes go, or how to show a mockup, is an instruction for this run only. Follow it and keep it out of the note.
 
 ## Steps
 
 1. **Get the note.**
    - Note file given: use it.
-   - Issue number: read it with `gh issue view {n}`.
+   - Issue number: read it with `gh issue view {n} --json title,body,comments`. Without `--json`, an old `gh` fails.
    - No note yet: create `notes/{yyyyMMdd}-{slug}.md`. For my own project with a folder in `projects/`, create `projects/{project}/{yyyyMMdd}-{slug}.md` instead. Put my description on top, in my words, under `## My note`.
 2. **Read before you ask.**
-   - Read the touched code, project docs, earlier notes (`notes/` or the project folder) and recent commits on those files.
+   - A start pack named in the prompt: read that first.
+   - No start pack: run `python "{RS.AI folder}/scripts/notes.py" find "{words for the feature}"` and open only the notes, docs and clone READMEs that match. Notes live in `notes/`, or in the project's folder in `projects/`.
+   - Then read the touched code and the recent commits on those files.
    - Bug: find the line that causes it. Search for the same flaw elsewhere.
    - Bug seen on a phone: first find out which browser the app was opened or installed in (project notes, else ask). Reproduce it there, since an installed web app runs in the browser that installed it. If it does not reproduce there, it stays open. Never call it fixed based on another browser.
 3. **Settle the readiness points.** Mark each one settled (with source), assumed (with reason) or open.
@@ -64,6 +65,9 @@ Input: $ARGUMENTS
 
    ## Decisions
    - {decision}, because {why}
+
+   ## Code found
+   Seen on `main` at {sha}. For each place: file and lines, what it does, who calls it, its tests, and the commands that worked. Keep this part within about 2,000 bytes.
    ```
 
    - `Screens:` is `none`, or one line per screen in the format of the `Screens:` part in `scripts/autopilot/rules/screens.md` → Before the build.

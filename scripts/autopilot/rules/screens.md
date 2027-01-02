@@ -20,18 +20,18 @@ A build from a note without `Screens:` adds it before it changes code.
 - A new screen or a new layout first gets a mockup, which the user approves through the questions file.
 - A small change to a screen that exists: the reference is a picture of that screen on `main`, with a requirement that says what changes. No question.
 - The mockup counts together with the note's `## Decisions`: a difference the user chose is no finding.
-- A mockup is saved as WebP at quality 85, not PNG: about half the bytes. It goes in the note's folder, at most 1,000,000 bytes (above that it does not sync). A project's notes may name another folder.
+- A mockup is saved as WebP at quality 85 (Playwright: pass `quality: 85`; its default 100 is lossless), not PNG: about half the bytes. It goes in the note's folder, at most 1,000,000 bytes (above that it does not sync, and neither does a new PNG over 50,000 bytes). A project's notes may name another folder.
 - Before you write a screen, open each of its mockup pictures with your file reading tool, not only when you compare at the end.
 
 ## The pictures
-One built picture per mockup picture, saved as WebP like the mockup, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. Then write `screens.json` in that folder:
+One built picture per mockup picture, saved as WebP like the mockup, at its width and theme, in the autopilot's folder for the feature (never in git). The project's notes say how to make one. For a web page on Linux: `chromium-headless-shell --window-size={w},{h} --blink-settings=preferredColorScheme=1 --screenshot={file} {url}` (`1` is the light theme, `0` the dark one; plain `chromium --headless` makes no page under 500 wide). Then write `screens.json` in that folder:
 
 ```json
 {"head": "{sha of the commit the pictures were made at}",
  "screens": [{"name": "Import", "mockup": "{path}", "built": "{path}", "verdict": "matches", "differences": "{what differs, or none}"}]}
 ```
 
-or `{"head": "{sha}", "noChange": "{why nobody sees a difference}"}`.
+or `{"head": "{sha}", "noChange": "{why nobody sees a difference}"}`. Each path is a full path, or one from the autopilot's folder for the feature.
 
 - `verdict` is `matches` only when layout, order and parts are the same. Spacing, a shade or a few pixels may differ: say so in `differences`. So may a difference that the mockup itself explains, such as two notices in one picture that the app shows one at a time: say so in `differences` and the PR text, and ask nothing. Ask only when the look itself differs and you cannot match it. Else fix the screen.
 - A built picture with the same bytes as its mockup is refused: it looks copied. Two real screenshots can come out equal, such as a mockup made from the running app with injected changes. Only then add `"identical": "{why they are equal}"` to that entry. The reviewer checks it. Never for a copied file. The same file as both is always refused.

@@ -46,7 +46,7 @@ _YES_NO = re.compile(
 _LOGIN = re.compile(
     r"(?i:log(?:in|out)(?:async)?)\Z|[Ll]og(?:[Ii]n|[Oo]ut)(?=[A-Z0-9_])|LOG(?:IN|OUT)(?=[_0-9])"
 )
-_CALL = re.compile(r"(?<!\w)([^\W\d]\w*)[ \t]*(?:\?\.[ \t]*)?\(")
+_CALL = re.compile(r"(?<!\w)([^\W\d]\w*)[ \t]*(?:<[^<>\n]*>)?[ \t]*(?:\?\.[ \t]*)?\(")
 _DECLARED = re.compile(r"(?<!\w)(?:record(?:\s+(?:class|struct))?|class|struct)\s+([^\W\d]\w*)")
 _NAMEOF = re.compile(r"(?<!\w)nameof[ \t]*\([^()\[\]{}]*\)")
 _PLACEHOLDER = re.compile(r"\{(@?)([^\W\d]\w*)(?:[,:][^{}\n]*)?\}")
@@ -71,19 +71,21 @@ _VERBATIM_HOLES = re.compile(r'""|\{\{|\{|"')
 
 # The payload rule.
 _DOT = r"\s*(?:\?\.|!\.|\.)\s*"
-_OPEN = r"[ \t]*(?:\?\.[ \t]*)?\("
-_CS_LOG = re.compile(
-    r"(?<!\w)(?:Log" + _DOT + r"(?:Verbose|Debug|Information|Warning|Error|Fatal)"
-    r"|(?P<name>Log(?:[A-Z]\w*)?))" + _OPEN
-)
-_JS_LOG = re.compile(
-    r"(?<![\w$])(?:console" + _DOT + r"(?:log|error|warn|info|debug|trace|table|dir|assert)"
-    r"|(?:[\w$]*[Ll]ogger|_?log)" + _DOT + r"(?:log|error|warn|info|debug|trace|fatal)"
-    r"|(?P<name>log[A-Z]\w*))" + _OPEN
-)
+_OPEN = r"[ \t]*(?:<[^<>\n]*>)?[ \t]*(?:\?\.[ \t]*)?\("
+# Payload candidates are all calls. The receiver reader below decides which are log calls.
+_CS_LOG = re.compile(r"(?<!\w)(?P<name>[^\W\d]\w*)" + _OPEN)
+_JS_LOG = _CS_LOG
 _LOGIN_NAMES = frozenset(
     name + ending for name in ("LogIn", "LogOut", "logIn", "logOut") for ending in ("", "Async")
 )
+_LOG_LOOKALIKE = re.compile(r"(?i)^(?:logic|logistic|logarithm|logbook)")
+_LOG_LOWER_LOOKALIKE = frozenset(("logon", "logoff", "logit", "logits", "logotype"))
+_CHAIN_METHODS = frozenset(
+    "log error warn info debug trace fatal verbose information warning write "
+    "beginscope child forcontext withproperty getlogger getcurrentclasslogger "
+    "table dir assert".split()
+)
+_CONSOLE_METHODS = frozenset("log error warn info debug trace table dir assert".split())
 _CALL_WORDS = frozenset("await return yield else throw case do in of typeof and or not".split())
 _BODY = re.compile(
     r"(?<!\w)(?:payload|body|rawbody|requestbody|responsebody|errorbody|rawtext)(?!\w)", re.I
@@ -347,35 +349,126 @@ def _phone_is_data(code, start, end, quoted, brackets):
     return False
 
 
-def _find_calls(code):
+def _is_log_name(name):
+    """True for a log call name, not for words that merely start with the same letters."""
+    lowered = name.lower()
+    if _LOG_LOOKALIKE.match(name) or name.startswith("Logo"):
+        return False
+    if lowered in ("logo", "logos") or lowered.startswith(("logourl", "logo_")):
+        return False
+    if lowered in _LOG_LOWER_LOOKALIKE and name == lowered:
+        return False
+    return lowered.startswith("log")
+
+
+def _logger_word(name):
+    lowered = name.lower()
+    if _LOGIN.match(name) and not lowered.endswith("logger"):
+        return False
+    plain = lowered.lstrip("_")
+    return (plain == "log" or lowered.endswith("logger") or plain == "logmanager"
+            or plain.startswith("getlogger"))
+
+
+def _open_back(code, close):
+    """Returns the opening bracket paired with the closing bracket at close."""
+    depth = 0
+    for pos in range(close, -1, -1):
+        if code[pos] == ")":
+            depth += 1
+        elif code[pos] == "(":
+            depth -= 1
+            if depth == 0:
+                return pos
+    return -1
+
+
+def _method_before(code, opening):
+    """Returns the method name before an opening bracket, skipping a generic argument list."""
+    at = _back(code, opening)
+    if at >= 0 and code[at] == ">":
+        depth = 0
+        for pos in range(at, -1, -1):
+            if code[pos] == ">":
+                depth += 1
+            elif code[pos] == "<":
+                depth -= 1
+                if depth == 0:
+                    at = _back(code, pos)
+                    break
+    first = at
+    while first >= 0 and (code[first].isalnum() or code[first] in "_$"):
+        first -= 1
+    return first + 1, code[first + 1:at + 1]
+
+
+def _receiver_chain(code, start, cache):
+    """Returns (root start, root name, whether the receiver is a call result) for a method."""
+    if start in cache:
+        return cache[start]
+    dot = _back(code, start)
+    if dot < 0 or code[dot] != ".":
+        end = start
+        while end < len(code) and (code[end].isalnum() or code[end] in "_$"):
+            end += 1
+        result = (start, code[start:end], True)
+        cache[start] = result
+        return result
+    last = _back(code, dot)
+    if last >= 0 and code[last] in "?!":
+        last = _back(code, last)
+    if last >= 0 and code[last] == ")":
+        opening = _open_back(code, last)
+        method_start, _ = _method_before(code, opening) if opening >= 0 else (-1, "")
+        if method_start >= 0:
+            parent = _receiver_chain(code, method_start, cache)
+            result = (parent[0], parent[1], True)
+        else:
+            result = (start, "", True)
+    else:
+        first = last
+        while first >= 0 and (code[first].isalnum() or code[first] in "_$"):
+            first -= 1
+        result = (first + 1, code[first + 1:last + 1], False)
+    cache[start] = result
+    return result
+
+
+def _log_call(code, start, name, cache, payload=False):
+    """Returns the chain root and whether this call writes a log."""
+    dot = _back(code, start)
+    if dot < 0 or code[dot] != ".":
+        return start, _is_log_name(name)
+    root_start, root_name, from_call = _receiver_chain(code, start, cache)
+    method = name.lower()
+    if root_name.lower() == "math" and method == "log":
+        return root_start, False
+    accepted = _is_log_name(name)
+    if root_name.lower() == "console":
+        if payload:
+            accepted = accepted or method in _CONSOLE_METHODS
+        elif not from_call:
+            accepted = True
+    elif _logger_word(root_name):
+        # A logger variable exposes its own methods to the name rule. Payloads and factory
+        # chains need a logging link, so log.push(body) and log.filter(...).map(...) stay out.
+        accepted = accepted or method in _CHAIN_METHODS or (not payload and not from_call)
+    return root_start, accepted
+
+
+def _find_calls(code, cache=None):
     """Returns the log calls and the other `...log...(` calls, each as (start, open bracket)."""
     logs, others = [], []
+    cache = {} if cache is None else cache
     for match in _CALL.finditer(code):
         name = match.group(1)
         at, opening = match.start(), match.end() - 1
         if _LOGIN.match(name):
             continue
-        start, receiver_logs = at, False
-        dot = _back(code, at)
-        if dot >= 0 and code[dot] == ".":
-            before = dot - 1
-            if before >= 0 and code[before] in "?!":
-                before -= 1
-            last = _back(code, before + 1)
-            first = last
-            while first >= 0 and (code[first].isalnum() or code[first] == "_"):
-                first -= 1
-            receiver = code[first + 1:last + 1].lower()
-            if receiver == "console":
-                attached = dot == at - 1 and last == before and code[dot - 1] != "!"
-                receiver_logs = attached
-            else:
-                receiver_logs = receiver.endswith("logger") or receiver.lstrip("_") == "log"
-            if receiver_logs:
-                start = first + 1
-        lowered = name.lower()
-        if receiver_logs or lowered.startswith("log"):
+        start, receiver_logs = _log_call(code, at, name, cache)
+        if receiver_logs:
             logs.append((start, opening))
+        lowered = name.lower()
         if match.end(1) == opening and "log" in lowered[:-1]:
             others.append((at, opening))
     return logs, others
@@ -473,11 +566,15 @@ class _Source:
         return self.line_end(line), False
 
     @cached_property
+    def chain_cache(self):
+        return {}
+
+    @cached_property
     def calls(self):
         """The log calls and the other `...log...(` calls, each as (start, open bracket, end)."""
         return tuple(
             [(start, opening, self.call_end(opening)[0]) for start, opening in found]
-            for found in _find_calls(self.names)
+            for found in _find_calls(self.names, self.chain_cache)
         )
 
     @cached_property
@@ -735,7 +832,7 @@ def _payload_call(source, match, cs, spans, bodies, fed, fed_new):
     """Returns (line, builder or None) when this log call writes a body."""
     code = source.code
     name, start = match.group("name"), match.start()
-    if name in _LOGIN_NAMES:
+    if name in _LOGIN_NAMES or _LOGIN.match(name):
         return None
     if cs and name == "Log":
         dot = _back(code, start)
@@ -743,7 +840,8 @@ def _payload_call(source, match, cs, spans, bodies, fed, fed_new):
             last = _back(code, dot)
             if code[max(0, last - 3):last + 1] == "Math":
                 return None
-    if not _is_call(code, start, cs):
+    root_start, logging = _log_call(code, start, name, source.chain_cache, payload=True)
+    if not logging or not _is_call(code, start, cs):
         return None
     opening = match.end() - 1
     end, closed = source.call_end(opening)
@@ -758,7 +856,7 @@ def _payload_call(source, match, cs, spans, bodies, fed, fed_new):
         if builder is None:
             return None
     line = source.line_of(start)
-    if _marked(source, line):
+    if _marked(source, line) or _marked(source, source.line_of(root_start)):
         return None
     return line, builder
 
@@ -798,9 +896,10 @@ def find_payload_hits(text, file_path, new_spans=None, source=None):
         if hit is None:
             continue
         line, builder = hit
-        if line not in shown:
-            trimmed = source.line_text(line).strip()
-            shown[line] = trimmed if len(trimmed) <= 200 else trimmed[:197] + "..."
+        if line in shown:
+            continue
+        trimmed = source.line_text(line).strip()
+        shown[line] = trimmed if len(trimmed) <= 200 else trimmed[:197] + "..."
         hits.append((line, shown[line], builder))
     return hits
 
@@ -867,9 +966,10 @@ def _payload_message(file_path, hits):
         message.append(f"  Line {line}: {shown}{suffix}")
     message += [
         "Log the ID of the entity, or the few safe fields you need, never the body.",
-        "If this call is safe, add `pii-log-ok: <reason>` in a comment on its first line or on a",
-        "`//` line right above it. The reason is required. For the name rule the marker covers",
-        "only `address` and `phone`. See guardrails/privacy.md.",
+        "If this call is safe, add `pii-log-ok: <reason>` on its first line or final chain link,",
+        "or on a `//` line right above either. A middle-link marker does not cover later links.",
+        "The reason is required. For the name rule the marker covers only `address` and `phone`.",
+        "See guardrails/privacy.md.",
     ]
     return message
 
