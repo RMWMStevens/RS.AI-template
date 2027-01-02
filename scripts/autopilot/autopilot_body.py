@@ -802,7 +802,7 @@ def review_accounts():
 
 # An add-on's function of this name replaces this one (addons/*/autopilot.py)
 def ceiling_wait(stage, acct):
-    """Why the account's own budget holds a new self-queued stage, as a few words; "" when it does not."""
+    """Why the account's own budget holds a new self-queued stage or the daily template publish, as a few words; "" when it does not."""
     return ""
 
 

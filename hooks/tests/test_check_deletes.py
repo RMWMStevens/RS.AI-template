@@ -442,10 +442,22 @@ class TempDeletesTests(unittest.TestCase):
                     server.close()
                     continue
                 if kind == "program":
+                    import time
                     shutil.copy(shutil.which("sleep"), file)
                     with subprocess.Popen([str(file), "60"], cwd=self.base) as program:
-                        self.assertIn("in use", self.why(folder))
-                        program.kill()
+                        try:
+                            # Wait for the executable link that the guard reads.
+                            deadline = time.monotonic() + 10
+                            while time.monotonic() < deadline:
+                                with contextlib.suppress(FileNotFoundError):
+                                    if os.readlink(f"/proc/{program.pid}/exe") == str(file):
+                                        break
+                                time.sleep(0.05)
+                            else:
+                                self.fail("procfs did not expose the running program")
+                            self.assertIn("in use", self.why(folder))
+                        finally:
+                            program.kill()
                     self.assertIsNone(self.why(folder))
                     continue
                 file.write_text("x", encoding="utf-8")

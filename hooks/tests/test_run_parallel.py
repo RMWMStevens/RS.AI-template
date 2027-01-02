@@ -30,6 +30,13 @@ def free(*values):
                                       lambda path: unittest.mock.Mock(free=left.pop(0) if len(left) > 1 else left[0]))
 
 
+def memory(*values):
+    """Stands in for the memory check: one low/not-low answer per look, then the last one again."""
+    left = list(values)
+    return unittest.mock.patch.object(run_parallel, "low_memory",
+                                      lambda: left.pop(0) if len(left) > 1 else left[0])
+
+
 class TemplateChangedTests(unittest.TestCase):
     def test_no_change_and_no_new_file_skips_them(self):
         with git_answers((0, b""), (0, b"")):
@@ -69,7 +76,7 @@ class RunsTests(unittest.TestCase):
                     f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        {body}\n",
                     encoding="utf-8")
             printed = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # main() reconfigures it, as a real stdout
-            with unittest.mock.patch.object(run_parallel, "ROOT", Path(temp)), free(run_parallel.ROOM), \
+            with unittest.mock.patch.object(run_parallel, "ROOT", Path(temp)), free(run_parallel.ROOM), memory(False), \
                     unittest.mock.patch.object(run_parallel, "FOLDERS", [folder]), contextlib.redirect_stdout(printed):
                 self.assertEqual(1, run_parallel.main(["--runs", "1"]))
             printed.flush()
@@ -79,7 +86,35 @@ class RunsTests(unittest.TestCase):
         self.assertEqual("1 of 2 runs passed", lines[-1])
 
 
+class LowMemoryTests(unittest.TestCase):
+    def test_linux_is_low_under_the_room_for_ram(self):
+        pc, room = unittest.mock.Mock(), run_parallel.MEMORY_ROOM
+        with unittest.mock.patch.multiple(run_parallel, LINUX=True, PC_LINUX=pc):
+            for ram, low in ((room, False), (room - 1, True), (2 * room, False)):
+                pc.memory.return_value = (ram, ram)
+                with self.subTest(ram=ram):
+                    self.assertEqual(low, run_parallel.low_memory())
+
+    def test_windows_does_not_read_memory(self):
+        pc = unittest.mock.Mock()
+        with unittest.mock.patch.multiple(run_parallel, WINDOWS=True, LINUX=False, PC_LINUX=pc):
+            self.assertFalse(run_parallel.low_memory())
+        pc.memory.assert_not_called()
+
+    def test_a_read_error_propagates(self):
+        pc = unittest.mock.Mock()
+        pc.memory.side_effect = OSError("no counters")
+        with unittest.mock.patch.multiple(run_parallel, LINUX=True, PC_LINUX=pc):
+            with self.assertRaisesRegex(OSError, "no counters"):
+                run_parallel.low_memory()
+
+
 class RoomTests(unittest.TestCase):
+    def setUp(self):
+        patch = memory(False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_room_waits_until_there_is_room(self):
         room = run_parallel.Room()
         with free(0, 0, run_parallel.ROOM), unittest.mock.patch.object(run_parallel, "LOOK", 0.01), \
@@ -105,6 +140,125 @@ class RoomTests(unittest.TestCase):
                 order.append("first ends")
             other.join(10)
         self.assertEqual(["first ends", "second"], order)
+
+    def test_memory_waits_until_there_is_enough(self):
+        room, order = run_parallel.Room(), []
+        low, printed_memory = threading.Event(), threading.Event()
+
+        def memory_reading():
+            return low.is_set()
+
+        def print_and_signal(*args, **kwargs):
+            print(*args, **kwargs)
+            printed_memory.set()
+
+        def second():
+            with room():
+                order.append("second")
+
+        with free(run_parallel.ROOM), unittest.mock.patch.object(run_parallel, "low_memory", memory_reading), \
+                unittest.mock.patch.object(run_parallel, "print", side_effect=print_and_signal, create=True), \
+                unittest.mock.patch.multiple(run_parallel, PATIENCE=0.05, LOOK=0.01), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            other = threading.Thread(target=second, daemon=True)
+            with room():
+                low.set()
+                other.start()
+                self.assertTrue(printed_memory.wait(1))
+                self.assertEqual([], order)
+                self.assertEqual(1, printed.getvalue().count("little memory: one run at a time"))
+                low.clear()
+            other.join(10)
+        self.assertEqual(["second"], order)
+        self.assertEqual((0, None), (room.running, room.stuck))
+        self.assertEqual(1, printed.getvalue().count("little memory: one run at a time"))
+
+    def test_memory_goes_on_one_run_at_a_time_when_none_comes(self):
+        room, order = run_parallel.Room(), []
+        waiting = threading.Event()
+        real_wait = room.changed.wait
+
+        def wait_for_room(timeout):
+            waiting.set()
+            return real_wait(timeout)
+
+        def second():
+            with room():
+                order.append("second")
+
+        with free(run_parallel.ROOM), memory(True), \
+                unittest.mock.patch.object(room.changed, "wait", side_effect=wait_for_room), \
+                unittest.mock.patch.multiple(run_parallel, PATIENCE=0.05, LOOK=0.01), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            other = threading.Thread(target=second, daemon=True)
+            with room():
+                other.start()
+                self.assertTrue(waiting.wait(1))
+                self.assertEqual([], order)
+                self.assertTrue(other.is_alive())
+                order.append("first ends")
+            other.join(10)
+            self.assertFalse(other.is_alive())
+        self.assertEqual(["first ends", "second"], order)
+        self.assertIsNone(room.stuck)
+        self.assertEqual(1, printed.getvalue().count("little memory: one run at a time"))
+        self.assertNotIn("waiting up to", printed.getvalue())
+
+    def test_low_temp_room_keeps_the_wait_when_memory_is_low(self):
+        room, order = run_parallel.Room(), []
+        now, waiting = [0.0], threading.Event()
+        real_wait = room.changed.wait
+
+        def wait_for_room(timeout):
+            if room.running:
+                waiting.set()
+                return real_wait(timeout)
+            now[0] += timeout
+            return real_wait(0)
+
+        def second():
+            with room():
+                order.append("second")
+
+        with free(0), memory(True), \
+                unittest.mock.patch.object(run_parallel.time, "monotonic", lambda: now[0]), \
+                unittest.mock.patch.object(room.changed, "wait", side_effect=wait_for_room), \
+                unittest.mock.patch.multiple(run_parallel, PATIENCE=2, LOOK=1), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            other = threading.Thread(target=second, daemon=True)
+            with room():
+                self.assertEqual(2, now[0])
+                other.start()
+                self.assertTrue(waiting.wait(1))
+                self.assertEqual([], order)
+                self.assertTrue(other.is_alive())
+                order.append("first ends")
+            other.join(10)
+            self.assertFalse(other.is_alive())
+        self.assertEqual(["first ends", "second"], order)
+        self.assertEqual(0, room.running)
+        self.assertIn("waiting up to 2 s", printed.getvalue())
+        self.assertEqual(1, printed.getvalue().count("little memory: one run at a time"))
+
+    def test_enough_memory_allows_eight_runs_at_once(self):
+        room, barrier, errors = run_parallel.Room(), threading.Barrier(8), []
+
+        def work():
+            try:
+                with room():
+                    barrier.wait(timeout=2)
+            except Exception as e:  # noqa: BLE001  the test reports every thread's error
+                errors.append(e)
+
+        with free(run_parallel.ROOM), memory(False):
+            threads = [threading.Thread(target=work) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual([], errors)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(0, room.running)
 
     def test_run_has_a_temp_folder_of_its_own_that_is_removed_after_it(self):
         seen = []

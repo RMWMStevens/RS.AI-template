@@ -28,6 +28,8 @@ The hooks in `hooks/` run from your user-level `~/.claude/settings.json`, so the
 
 One exception, on a computer that `addons/vm` set up for unattended work: a Claude chat that you open (not a stage chat, a headless review or Vibe) may delete in `/tmp` and `/dev/shm` when the whole command is one plain `rm` of full paths. It is still refused for the two folders themselves and the dedicated autopilot temp root, the folders of Claude Code, the system and features at work, a link or a mount, what a running program uses, and a copy of a real repo with unsaved work. Unreadable feature, process or Git state also refuses the delete. A real repository with uncommitted files or unpushed commits is never temp output.
 
+Within that exception, and with its other limits, only the `/rs:autopilot` chat may delete more in the temp folder of a merged or dropped feature. A repository there counts as temp output when its Git folder is inside that folder too and none of its remotes points outside it, even if the repository is broken. A repository whose config may not be opened stays. One that Git cannot read may go too, unless its config includes another file or names a remote outside that folder. A readable repository with an outside remote gets the normal check for unsaved work.
+
 A folder delete checks the repository before deciding that no work is lost. An unreadable repository whose `objects` folder holds files or cannot be listed blocks the delete, as does unreadable `git status`. An empty or broken `.git` with no objects can pass. PowerShell hashtable keys are read as keys, not as programs to run. Deletes behind launchers such as `env -S`, `fd -x`, `watch`, `su`, `taskset`, `strace` or `systemd-run` block because their paths cannot be read. A standalone `command -v name` or `command -V name` is only a lookup and passes.
 
 It does not see a delete by a program (a script file in Python or Node, a test, a build). So let agents work alone only where losing files is acceptable (`README.md` → Unattended work).
@@ -100,6 +102,8 @@ python hooks/tests/run_parallel.py
 python hooks/tests/run_pii_fixtures.py
 python hooks/tests/run_secrets_fixtures.py
 ```
+
+`run_parallel.py` runs several test processes at once. Each gets its own temp folder, which is removed when it ends. While less than 1 GiB is free there, fewer run at the same time.
 
 After a change to how a guard starts, also run `python hooks/tests/run_claude_guards.py` (live runs, needs a Claude login). Besides each guard alone, it checks that a handler which two settings files define runs once and still blocks, and what a `PostToolBatch` hook sees. For the Vibe guard, run `python hooks/tests/run_vibe_guards.py` (live, needs a Mistral sign-in and `python setup.py --vibe` first). The live checks must show that Vibe:
 

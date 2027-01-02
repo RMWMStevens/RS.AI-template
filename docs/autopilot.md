@@ -631,4 +631,4 @@ What the design relies on, seen 7 to 15 Dec 2026:
 - Whether Claude Code takes `worktree.bgIsolation` from `--settings`: the docs say nothing about it. Its default, `worktree`, would move a chat that edits the main checkout into a worktree under `.claude/worktrees/` (docs: agent view, "How file edits are isolated"). The autopilot compares each chat's folder in agent view with the repo, tells me when they differ, and reads the transcript from the folder the chat runs in.
 
 ## Tests
-`python hooks/tests/run_parallel.py` from the RS.AI folder runs them with the hook tests, 8 runs at a time. To debug one failure, run its file on its own: `python -m unittest discover -s scripts/autopilot/tests -p test_x.py`.
+`python hooks/tests/run_parallel.py` from the RS.AI folder runs them with the hook tests, up to 8 runs at a time. On Linux `Room` holds new runs while free RAM is under 2 GiB. Active runs finish, then it goes on one at a time without a memory wait; little temp room still waits up to `PATIENCE`, so the suite ends. To debug one failure, run its file on its own: `python -m unittest discover -s scripts/autopilot/tests -p test_x.py`.

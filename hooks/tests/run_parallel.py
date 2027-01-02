@@ -1,6 +1,6 @@
-"""Run the hook tests, the scripts' tests (scripts/*/tests) and the add-ons' tests (addons/*/tests) in parallel, 8 runs at a time. This
-is the normal check, before you report a change ready. `--runs N` runs N at a time, for a PC with less memory. While the temp
-folder has little room, fewer run at a time, or it waits (`Room`).
+"""Run the hook tests, the scripts' tests (scripts/*/tests) and the add-ons' tests (addons/*/tests) in parallel, up to 8 runs at a time.
+This is the normal check, before you report a change ready. `--runs N` runs at most N at a time. While the temp folder or, on Linux,
+the memory has too little free, fewer run at a time, or it waits (`Room`).
 
 Each test file runs as one process, except the big ones in SPLIT, whose tests are dealt over several processes.
 That is safe because each run gets its own temp folders: test_me_sync.py also takes a free port per test,
@@ -33,18 +33,21 @@ import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from git_fixture import remove_tree
+from git_fixture import load, remove_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 FOLDERS = [ROOT / "hooks" / "tests", *sorted(ROOT.glob("scripts/*/tests")), *sorted(ROOT.glob("addons/*/tests"))]
 SPLIT = {"test_vibe_backend": 5, "test_vibe_run": 5, "test_me_sync": 5, "test_autopilot": 10}  # tests per process
 ROOM = 1 << 30  # free bytes in the temp folder that a new run needs: a whole run took 625 MB at its most (2 Jan 2027)
-PATIENCE, LOOK = 600, 5  # seconds: how long to wait for that room with no run at work, and between two looks
+MEMORY_ROOM = 2 * 2**30  # free RAM is under 2 GiB: no second run starts; the whole suite, 8 at once, took up to 1.4 GB (2 Jan 2027)
+PATIENCE, LOOK = 600, 5  # seconds: how long to wait for temp room with no run at work, and between two looks
 TEMPLATE = ("scripts/template", "addons/template")  # the files whose change runs the template's tests
 # The files whose runs took 20 s or more in the Windows test (31 Dec 2026), longest first: they start first, so none
 # of them runs on alone at the end. On Windows only: on Linux other files are long, and with this order the whole run
 # took longer there. The seconds that a run prints show when this list is out of date.
 WINDOWS = os.name == "nt"
+LINUX = sys.platform.startswith("linux")
+PC_LINUX = load("run_parallel_pc_linux", ROOT / "scripts" / "autopilot" / "pc_linux.py") if LINUX else None
 FIRST = ("test_windows_runner", "test_check_destructive_git", "test_windows_autopilot", "test_fresh_code",
          "test_vm_phones", "test_vm_remove", "test_vm_profiles", "test_review", "test_vm_update_pc", "test_vibe_checks",
          "test_vibe_backend", "test_run_tree", "test_second_review", "test_setup_ps1", "test_guard_forms")
@@ -114,27 +117,56 @@ def runs_of(folder):
     return whole + split
 
 
+def low_memory():
+    """True on Linux when free RAM is under 2 GiB; False on other platforms."""
+    if not LINUX:
+        return False
+    return PC_LINUX.memory()[0] < MEMORY_ROOM
+
+
+def little_room():
+    """True when the temp folder has less than ROOM free."""
+    return shutil.disk_usage(tempfile.gettempdir()).free < ROOM
+
+
+def shortage():
+    """(temp folder low, memory low): why a new run must wait."""
+    return little_room(), low_memory()
+
+
 class Room:
     """Holds a run back while the temp folder has less than ROOM free (in the VM it is in memory, and other work fills it
-    too): while runs of this one are at work, no more start. With none at work it waits PATIENCE seconds for room and
-    then goes on one run at a time."""
+    too) or Linux has less than MEMORY_ROOM free RAM. Active runs finish before another starts. With none active, little
+    temp room waits up to PATIENCE seconds; little memory starts one run at once. While either shortage lasts, runs go
+    one at a time. Prints the memory shortage once."""
 
     def __init__(self):
-        self.changed, self.running, self.stuck = threading.Condition(), 0, None  # stuck: since when no room and no run at work
+        self.changed, self.running, self.stuck = threading.Condition(), 0, None  # stuck: since when temp room is low and no run is at work
+        self.memory_noted = False
 
     @contextlib.contextmanager
     def __call__(self):
         with self.changed:
-            while shutil.disk_usage(tempfile.gettempdir()).free < ROOM:
+            while True:
+                room_low, memory_low = shortage()
+                if not room_low:
+                    self.stuck = None
+                if not memory_low:
+                    self.memory_noted = False
+                if not room_low and not memory_low:
+                    break
+                if memory_low and not self.memory_noted:
+                    print("little memory: one run at a time", flush=True)
+                    self.memory_noted = True
                 if not self.running:
+                    if not room_low:
+                        break  # only memory is low: a run makes the VM grow, waiting does not
                     if self.stuck is None:
                         self.stuck = time.monotonic()
                         print(f"little room in {tempfile.gettempdir()}: waiting up to {PATIENCE} s", flush=True)
                     if time.monotonic() - self.stuck >= PATIENCE:
                         break
                 self.changed.wait(LOOK)
-            else:
-                self.stuck = None
             self.running += 1
         try:
             yield
@@ -197,7 +229,7 @@ def main(argv=()):
 def own_temp():
     """One temp folder for this process and the ones it starts, removed at the end, also after a failed run or Ctrl+C:
     tests leave folders behind, and /tmp can be in memory."""
-    folder = tempfile.mkdtemp(prefix="rst-")  # short: Windows paths and Unix sockets have a length limit
+    folder = tempfile.mkdtemp(prefix="r")  # short: Windows paths and Unix sockets have a length limit
     try:
         with unittest.mock.patch.dict(os.environ, dict.fromkeys(("TMPDIR", "TEMP", "TMP"), folder)), \
                 unittest.mock.patch.object(tempfile, "tempdir", folder):
