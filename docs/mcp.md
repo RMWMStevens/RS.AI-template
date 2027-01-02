@@ -26,7 +26,7 @@ Its limits:
 - The real command must be `node` or an `.exe`. It starts without a shell, so `npx` and `.cmd` shims do not work.
 - It passes on tools only. Claude does not see a server's prompts and resources.
 
-If the autopilot is set to use no plan doc (`planDoc` false), its stage chats start with no MCP servers at all (`docs/autopilot.md`). Any check such a chat does must use a CLI or a script.
+The autopilot's stage chats start with no MCP servers (`docs/autopilot.md`), so a check in such a chat needs a CLI or a script.
 
 ## What it saves and costs
 

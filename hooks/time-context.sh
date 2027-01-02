@@ -1,12 +1,18 @@
 # Hook that adds the current local time to Claude's context.
 #
-# Usage: . time-context.sh [event]   (the event defaults to PostToolUse; hook input JSON on stdin)
+# Usage: . time-context.sh [event]   (hook input JSON on stdin)
+# The settings pass UserPromptSubmit or PostToolBatch (once after each batch of tool calls). Without an event it is
+# PostToolUse, which settings that setup.py has not renewed yet still use.
 #
 # CLAUDE_TIMESTAMPS_TZ sets the time zone; unset or empty means the system's own. Give it in POSIX
 # form, such as EST5EDT,M3.2.0,M11.1.0: Git Bash on Windows may not know a name like America/New_York
 # and then shows UTC without a warning.
 #
-# This runs after every tool call: use bash builtins only, with no external program and no subshell.
+# The command in the settings is `[ "$BASH_VERSION" ] || exec bash "{script}" {event}; . "{script}" {event}`.
+# A bash hook shell, such as Git Bash on Windows, reads this file into itself. Another `sh`, as on Linux,
+# gives its process to bash with `exec`. So no second process runs, but on Linux bash still has to load.
+#
+# This runs after each batch of tool calls: use bash builtins only, with no external program and no subshell.
 
 event=${1:-PostToolUse}
 

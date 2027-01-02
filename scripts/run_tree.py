@@ -1,8 +1,8 @@
 """`subprocess.run` with a timeout that works when the program has started children, such as git with its remote helper
 or an alias. `subprocess.run` ends only the program itself, then waits for its output, which stays open until the last
 child ends. Loaded by path (scripts/vibe_run.py, scripts/vibe_plan.py, scripts/vibe_update.py, scripts/chat_cleanup.py,
-scripts/autopilot/autopilot.py, hooks/check-destructive-git.py, hooks/me-sync.py, setup.py), because `python -I` puts no
-script folder on the import path.
+scripts/git_work.py, scripts/autopilot/autopilot_body.py, hooks/check-destructive-git.py, hooks/me-sync.py, setup.py),
+because `python -I` puts no script folder on the import path.
 """
 import contextlib
 import os
@@ -15,9 +15,10 @@ DRAIN_LIMIT = 5  # seconds to wait for the last output after that: a child that 
 
 def run_tree(args, timeout, input=None, **kwargs):
     """Runs `args` and returns its CompletedProcess with the output captured. `kwargs` go to Popen. On a timeout it ends
-    the program and every child it can find, and raises `subprocess.TimeoutExpired`, as `subprocess.run` does. taskkill
-    follows parent links, so a child whose parent has ended (Git's shell does that when it forks) can go on: the call
-    then returns after DRAIN_LIMIT."""
+    the program and every child it can find, and raises `subprocess.TimeoutExpired`, as `subprocess.run` does. On
+    Windows taskkill follows parent links, so a child whose parent has ended (Git's shell does that when it forks) can go
+    on: the call then returns after DRAIN_LIMIT. Elsewhere the whole process group ends, so only a child that moved to a
+    group or session of its own goes on."""
     p = subprocess.Popen(args, stdin=None if input is None else subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=os.name != "nt", **kwargs)
     try:

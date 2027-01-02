@@ -2,6 +2,8 @@
 A fake `ssh` that starts the command here makes a bare repo look like a remote elsewhere.
 Run from the RS.AI folder: python hooks/tests/run_parallel.py
 """
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -65,7 +67,8 @@ class PushCheckTests(unittest.TestCase):
         with unittest.mock.patch.object(ap, "HOME", f"{self.top}/home"):
             settings = json.loads(ap.chat_settings("k", "build"))
         self.chat = plain | settings["env"] | {"RS_AUTOPILOT_HOME": f"{top}/home"}
-        self.ready() if os.path.exists(self.repo) else None
+        if os.path.exists(self.repo):
+            self.ready()
 
     def ready(self, folder=None):
         """What the guard does before each shell command of the chat."""
@@ -192,23 +195,23 @@ class PushCheckTests(unittest.TestCase):
     def test_the_guard_makes_the_hooks_before_a_shell_command_and_puts_them_back(self):
         remove_tree(f"{self.item}/git-hooks")
 
-        guard = self.guard
-        guard("ls")
+        self.guard("ls")
         self.assertIn("main changes only", self.push("origin", "HEAD:main").stderr)
         Path(self.item, "git-hooks", "pre-push").write_text("#!/bin/sh\nexit 0\n")  # as `git lfs install --force` does
         Path(self.item, "git-hooks", "post-merge").write_text("#!/bin/sh\nexit 0\n")
-        guard("ls")
+        self.guard("ls")
         self.assertIn("main changes only", self.push("origin", "HEAD:main").stderr)
         self.assertEqual(self.names(), {"pre-push", "post-merge"})
         self.own_hook("pre-commit", "exit 0")
         self.own_hook("commit-msg", "exit 0")
         for command in (f'cd "{self.repo}" && npm test', f'git -C "{self.repo}" commit -m x'):  # the chat itself is elsewhere
-            os.remove(f"{self.item}/git-hooks/pre-commit") if "pre-commit" in self.names() else None
-            guard(command, self.top)
+            if "pre-commit" in self.names():
+                os.remove(f"{self.item}/git-hooks/pre-commit")
+            self.guard(command, self.top)
             self.assertEqual(self.names(), {"pre-push", "post-merge", "pre-commit", "commit-msg"}, command)
         self.on.rename(self.on.with_suffix(".off"))
         remove_tree(f"{self.item}/git-hooks")
-        guard("ls")
+        self.guard("ls")
         self.assertIn("pre-commit", self.names())  # the chat is mine again: the repo's own hooks still run
 
     def test_hooks_that_npm_puts_in_a_worktree_run_there(self):
@@ -230,6 +233,7 @@ class PushCheckTests(unittest.TestCase):
         self.push("origin", "feature/y")
         self.assertRegex(Path(self.top, "origin").read_bytes(), rb"^refs/heads/feature/y \w+ refs/heads/feature/y 0+\n$")
 
+    @unittest.skipUnless(os.name == "nt", "git runs a hook without a #! line as a shell script on Linux, and so does the stage chat")
     def test_a_hook_of_the_repo_that_cannot_run_stops_git_and_says_so(self):
         self.own_hook("pre-commit", "")
         Path(self.repo, ".git/hooks/pre-commit").write_text("exit 0\n")
@@ -287,6 +291,39 @@ class PushCheckTests(unittest.TestCase):
         p = subprocess.run([sys.executable, "-c", code], env=self.chat, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.main_on_the_remote(), self.git("rev-parse", "HEAD").stdout)
+
+    def test_a_vibe_builder_cannot_push_main(self):
+        item = {"key": "k", "vibe": {"worktree": self.repo}}
+        with unittest.mock.patch.object(ap, "ITEMS", f"{self.top}/home/items"), \
+                unittest.mock.patch.object(ap, "HOME", f"{self.top}/home"):
+            env = self.plain | {k: v for k, v in ap.vibe_step_env(item).items()
+                                if k.startswith(("GIT_CONFIG_", "RS_STAGE_ITEM"))}
+        refused = self.push("origin", "HEAD:main", env=env)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertEqual(self.push("origin", "feature/y", env=env).returncode, 0)
+
+    def test_only_the_stage_chat_of_a_working_feature_is_kept_from_merge_and_the_like(self):
+        code = LOAD.format(os.path.join(KIT, "autopilot.py")) + (
+            "tool.sys.argv = ['autopilot.py', *sys.argv[1:]]\ntool.main()\n")
+
+        def run(command, **extra):
+            return subprocess.run([sys.executable, "-c", code, command, "k"], env=self.chat | extra, capture_output=True,
+                                  text=True, encoding="utf-8")
+
+        for command in ("merge", "revert", "unhold", "drop", "add"):
+            with self.subTest(command=command):
+                p = run(command)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("Refused: the stage chat or builder of k", p.stderr)
+        self.assertNotIn("Refused:", run("status").stderr)
+        self.assertNotIn("Refused:", run("drop", RS_AUTOPILOT_HOME=f"{self.top}/other-home").stderr)  # a test's own home
+        self.on.rename(Path(self.item, "autopilot.off"))
+        self.assertNotIn("Refused:", run("drop").stderr)
+
+    def test_the_free_commands_match_the_guards(self):
+        sys.path.append(os.path.join(KIT, "hooks"))
+        import guard
+        self.assertEqual(ap.AUTOPILOT_FREE, guard.AUTOPILOT_FREE)
 
     def test_the_sync_of_my_rules_at_the_end_of_a_stage_chat_still_pushes_main(self):
         code = LOAD.format(os.path.join(RS, "hooks", "me-sync.py")) + (

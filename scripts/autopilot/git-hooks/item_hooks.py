@@ -1,4 +1,4 @@
-"""The git hooks of a stage chat: `{autopilot home}/items/{key}/git-hooks/`, the folder that `chat_settings` of ../autopilot.py
+"""The git hooks of a stage chat: `{autopilot home}/items/{key}/git-hooks/`, the folder that `chat_settings` of ../autopilot_body.py
 gives git as `core.hooksPath`. ../hooks/guard.py calls `ready` before each shell command, so the check on a push is back when
 something took it away, such as a tool that installs its own hooks there.
 

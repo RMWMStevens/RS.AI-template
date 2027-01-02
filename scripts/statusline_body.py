@@ -3,7 +3,7 @@
 Claude Code sends JSON on stdin. context_window.total_input_tokens is the size of the latest
 prompt: the tokens in the context window after the latest reply (input, cache write and cache
 read). prompt_cache says whether the cached chat is still warm, and Claude Code runs this script
-again when the cache expires, so the "cache gone" text shows while the chat sits idle.
+again when the cache expires, so the "no cache" text shows while the chat sits idle.
 The size part says nothing else: no advice on what to do, because the user wants none; the colour
 carries it. Why these sizes: docs/performance.md, Chat size.
 
@@ -47,7 +47,7 @@ def line(tokens: int, cold: bool = False, one_hour_cache: bool = True, sonnet: b
     text = f"{tokens // 1000}K context"
     colour = ""
     if cold:
-        text += ", cache gone"
+        text += ", no cache"
         # The 150K edge comes from the 1-hour cache write price; a 5-minute cache writes cheaper.
         if one_hour_cache and tokens >= COLD_HIGH:
             colour = RED
@@ -141,9 +141,8 @@ def extra_text() -> str:
 
 def vibe_text(now=None) -> str:
     """Vibe's plan usage as `Vibe: 42%`, or `Vibe: {week}%/{month}%` when the reading has a week, from the file that
-    scripts/vibe_plan.py saved. The last reading stays until the reset it names: a window past
-    its reset, or with no reset named, is left out.
-    Empty when there is no month to show."""
+    scripts/vibe_plan.py saved. The last reading stays until the reset it names: a window past its reset, or with no
+    reset named, is left out. Empty when there is no month to show."""
     now = time.time() if now is None else now
     try:
         with open(os.path.join(autopilot_folder(), "usage.vibe.json"), encoding="utf-8") as f:

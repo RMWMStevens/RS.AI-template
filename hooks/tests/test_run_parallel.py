@@ -1,7 +1,12 @@
-"""Tests for when run_parallel.py runs the template's tests."""
+"""Tests for when run_parallel.py runs the template's tests, what it prints and in which order it starts the runs."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
+import contextlib
+import io
 import subprocess
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -34,6 +39,52 @@ class TemplateChangedTests(unittest.TestCase):
             self.assertTrue(run_parallel.template_changed())
         with unittest.mock.patch.object(run_parallel.subprocess, "run", side_effect=OSError("no git")):
             self.assertTrue(run_parallel.template_changed())
+
+
+class RunsTests(unittest.TestCase):
+    def test_runs_says_how_many_run_at_once(self):
+        for argv, at_once in (([], 8), (["--runs", "3"], 3)):
+            with unittest.mock.patch.object(run_parallel, "FOLDERS", []), \
+                    unittest.mock.patch.object(run_parallel, "ThreadPoolExecutor") as pool, \
+                    unittest.mock.patch.object(run_parallel.sys, "stdout"):
+                pool.return_value.__enter__.return_value.map.return_value = []
+                run_parallel.main(argv)
+            pool.assert_called_once_with(at_once)
+
+    def test_main_prints_seconds_of_each_run_and_ends_with_the_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "tests"
+            folder.mkdir()
+            for stem, body in (("test_quick", "pass"), ("test_broken", "self.fail()")):
+                (folder / f"{stem}.py").write_text(
+                    f"import unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        {body}\n",
+                    encoding="utf-8")
+            printed = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # main() reconfigures it, as a real stdout
+            with unittest.mock.patch.object(run_parallel, "ROOT", Path(temp)), \
+                    unittest.mock.patch.object(run_parallel, "FOLDERS", [folder]), contextlib.redirect_stdout(printed):
+                self.assertEqual(1, run_parallel.main(["--runs", "1"]))
+            printed.flush()
+            lines = printed.buffer.getvalue().decode("utf-8").splitlines()
+        for stem in ("test_quick", "test_broken"):
+            self.assertEqual(1, sum(line.endswith(f" s  tests/{stem}") for line in lines), stem)
+        self.assertEqual("1 of 2 runs passed", lines[-1])
+
+
+class StartOrderTests(unittest.TestCase):
+    JOBS = [("hooks", ["test_a"]), ("hooks", ["test_me_sync.T.test_b"]),
+            ("addons", [run_parallel.FIRST[1]]), ("addons", [run_parallel.FIRST[0]])]
+
+    def test_start_order_on_windows_long_files_of_a_later_folder_start_first(self):
+        with unittest.mock.patch.object(run_parallel, "WINDOWS", True):
+            self.assertEqual([self.JOBS[i] for i in (3, 2, 0, 1)], run_parallel.start_order(self.JOBS))
+
+    def test_start_order_elsewhere_stays_as_it_came(self):
+        with unittest.mock.patch.object(run_parallel, "WINDOWS", False):
+            self.assertEqual(self.JOBS, run_parallel.start_order(self.JOBS))
+
+    def test_first_names_only_files_that_exist(self):
+        stems = {path.stem for folder in run_parallel.FOLDERS for path in folder.glob("test*.py")}
+        self.assertLessEqual(set(run_parallel.FIRST) - stems, {"test_second_review", "test_setup_ps1"})  # not in the template
 
 
 if __name__ == "__main__":

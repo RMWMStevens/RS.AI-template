@@ -138,7 +138,7 @@ def without_comments(text):
 
 
 def in_scope(path):
-    if not path.endswith(".cs"):
+    if not path.lower().endswith(".cs"):
         return False
     folders = path.replace("\\", "/").split("/")[:-1]
     return any(

@@ -1,16 +1,22 @@
 """Tests for scripts/vibe-usage.py: tokens, cache share and list-price cost per Vibe session or run."""
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import csv
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vibe_store_fixture import DAY_MS, make_export, make_session, message  # noqa: E402
+
+TODAY = date.today().isoformat()
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "vibe-usage.py"
 
@@ -22,7 +28,7 @@ class VibeUsageTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
 
     def run_script(self, *args):
-        env = {k: v for k, v in os.environ.items() if k != "VIBE_HOME"}
+        env = {k: v for k, v in os.environ.items() if k not in ("VIBE_HOME", "RS_AUTOPILOT_HOME")}
         env.update(HOME=str(self.home), USERPROFILE=str(self.home))
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True,
                               encoding="utf-8", env=env)
@@ -253,21 +259,73 @@ class VibeUsageTest(unittest.TestCase):
         self.assertIn("Limit hits since 2025-01-15: HTTP 429 x2, HTTP 402 x1 (2025-01-15: 429 x2 402 x1); "
                       "RS Autopilot failover rows: 402 x1, limit x1.", out)
 
+    def test_a_chat_with_a_journal_and_no_record_does_not_stop_the_report(self):
+        make_session(self.home, "aaaaaaaa-1")
+        self.journal(make_session(self.home, "child-bbbbbbbb", meta=False, tokens=None), 429)
+        self.assertIn("Limit hits since 2025-01-15: HTTP 429 x0", self.report())
+
     def test_no_limit_hits_says_zero(self):
         make_session(self.home, "aaaaaaaa-1")
         self.assertIn("Limit hits since 2025-01-15: HTTP 429 x0, HTTP 402 x0; RS Autopilot failover rows: none.", self.report())
 
-    def test_disk_prints_nothing_when_small_and_a_line_when_large(self):
-        logs = self.home / ".vibe" / "logs"
-        (logs / "session").mkdir(parents=True)
-        (logs / "session" / "big.bin").write_bytes(b"x" * 3000)
-        (logs / "vibe.log").write_bytes(b"y" * 1000)
-        quiet = self.run_script("disk")
-        self.assertEqual((quiet.returncode, quiet.stdout, quiet.stderr), (0, "", ""))
-        loud = self.run_script("disk", "--limit-bytes", "2000")
-        self.assertEqual(loud.returncode, 0)
-        self.assertIn("Vibe logs are", loud.stdout)
-        self.assertIn("session", loud.stdout)
+    def test_clean_removes_old_chats_and_keeps_todays_and_the_autopilots(self):
+        old = time.time() - 3 * 86400
+        for name, parent in (("old", None), ("child-old", "old"), ("needed", None), ("child-needed", "needed"),
+                             ("today", None), ("root", None), ("child-today", "root")):
+            folder = make_session(self.home, name, parent=parent)
+            if name not in ("today", "child-today"):
+                for path in [*folder.rglob("*"), folder]:
+                    os.utime(path, (old, old))
+        store = self.home / ".vibe" / "logs" / "session"
+        (store / "continue-pointers").mkdir()
+        for name in ("old", "today"):
+            (store / "continue-pointers" / f"p-{name}").write_text(name + "\n", encoding="utf-8")
+        (self.home / ".vibe" / "config.toml").write_text("x", encoding="utf-8")
+        (self.home / ".rs-autopilot").mkdir()
+        (self.home / ".rs-autopilot" / "state.json").write_text('{"items": [{"vibe": {"session": "needed"}}]}', encoding="utf-8")
+        chats = lambda: sorted(p.name for p in (store / "unified").iterdir())  # noqa: E731
+        every = chats()
+        dry = self.run_script("clean", "--before", TODAY, "--dry-run")
+        self.assertIn("Would remove 2 Vibe chats", dry.stdout, dry.stderr)
+        self.assertEqual(chats(), every)
+        done = self.run_script("clean", "--before", TODAY)
+        self.assertIn("Removed 2 Vibe chats", done.stdout, done.stderr)
+        self.assertEqual(chats(), ["child-needed", "child-today", "needed", "root", "today"])
+        self.assertEqual([p.name for p in (store / "continue-pointers").iterdir()], ["p-today"])
+        self.assertTrue((self.home / ".vibe" / "config.toml").is_file())
+
+    def test_clean_removes_nothing_when_the_autopilots_state_cannot_be_read(self):
+        folder = make_session(self.home, "old")
+        for path in [*folder.rglob("*"), folder]:
+            os.utime(path, (1, 1))
+        (self.home / ".rs-autopilot").mkdir()
+        (self.home / ".rs-autopilot" / "state.json").write_text('{"items": [', encoding="utf-8")
+        self.assertNotEqual(self.run_script("clean", "--before", TODAY).returncode, 0)
+        self.assertTrue(folder.is_dir())
+        (self.home / ".rs-autopilot" / "state.json").unlink()  # an autopilot that never ran here
+        self.assertEqual(self.run_script("clean", "--before", TODAY).returncode, 0)
+        self.assertFalse(folder.is_dir())
+
+    def test_clean_keeps_what_changed_since_the_day_the_chats_were_read(self):
+        now, day = time.time(), 86400
+        for name, age in (("read", 3), ("not-read", 1)):
+            folder = make_session(self.home, name)
+            for path in [*folder.rglob("*"), folder]:
+                os.utime(path, (now - age * day, now - age * day))
+        done = self.run_script("clean", "--before", (date.today() - timedelta(days=1)).isoformat())
+        self.assertIn("Removed 1 Vibe chats", done.stdout, done.stderr)
+        self.assertEqual([p.name for p in (self.home / ".vibe" / "logs" / "session" / "unified").iterdir()], ["not-read"])
+        self.assertNotEqual(self.run_script("clean", "--before", (date.today() + timedelta(days=1)).isoformat()).returncode, 0)
+
+    def test_clean_keeps_a_chat_that_is_open(self):
+        folder = make_session(self.home, "idle")
+        for path in [*folder.rglob("*"), folder]:
+            os.utime(path, (1, 1))
+        locks = self.home / ".vibe" / "logs" / "session" / "active"
+        locks.mkdir()
+        (locks / "idle.lock.json").write_text("{}", encoding="utf-8")
+        self.assertIn("Removed 0 Vibe chats", self.run_script("clean", "--before", TODAY).stdout)
+        self.assertTrue(folder.is_dir())
 
 
 if __name__ == "__main__":

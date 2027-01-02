@@ -1,12 +1,14 @@
 """Tests of the answers the loop gives at night (docs/autopilot.md → Questions and notes), of the title it gives a PR and of
 `unhold`. Every name is synthetic."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import contextlib
 import io
 import json
 import os
 import unittest
 import unittest.mock
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import test_autopilot as base
@@ -16,9 +18,7 @@ tearDownModule = base.tearDownModule
 PR = "https://github.com/o/r/pull/7"
 
 
-def local(hour, minute=0, day=24):
-    """That time on this PC's clock, as the loop reads the time."""
-    return datetime(2026, 12, day, hour, minute).astimezone(timezone.utc)
+local = base.local_time
 
 
 def question(header="Way", labels=("A (Recommended)", "B"), **extra):
@@ -32,8 +32,7 @@ class Loop(unittest.TestCase):
     facts = base.LoopTests.facts
 
     def setUp(self):
-        for folder in (ap.HOME, ap.ITEMS, ap.NOTES):
-            os.makedirs(folder, exist_ok=True)
+        base.make_folders()
         self.setUp_loop()
         self.now = local(1)
         ap.utcnow = lambda: self.now
@@ -188,6 +187,15 @@ class NightTests(Loop):
                 s, item = self.asked(**extra)
                 self.assertFalse(self.answered(s, item))
 
+    def test_a_round_with_pictures_waits_for_me(self):
+        s, item = self.asked()
+        images = ap.item_file(item["key"], "images")
+        os.makedirs(images, exist_ok=True)
+        ap.write(os.path.join(images, "shot.webp"), "webp")
+        self.assertFalse(self.answered(s, item))
+        os.remove(os.path.join(images, "shot.webp"))  # an empty folder holds no picture
+        self.assertTrue(self.answered(s, item))
+
     def test_answers_of_mine_that_are_on_their_way_are_left_alone(self):
         s, item = self.asked()
         ap.write(ap.item_file(item["key"], "answers.md"), "- Way: B\n")
@@ -265,7 +273,7 @@ class TitleTests(Loop):
         s = self.state()
         ap.set_title(s, self.item, self.pr("wip"))
         ap.set_title(s, self.item, self.pr("A title I typed later"))
-        self.assertEqual(self.gh, [["gh", "pr", "edit", PR, "--title", "Show the total"]])
+        self.assertEqual(self.gh, [["gh", "api", "-X", "PATCH", "repos/o/r/pulls/7", "-f", "title=Show the total"]])
 
     def test_a_title_i_typed_stays_after_a_change_of_that_pr(self):
         ap.set_title(self.state(), self.item, self.pr("wip"))
@@ -278,7 +286,7 @@ class TitleTests(Loop):
         ap.set_title(s, self.item, self.pr("Show the total"))
         ap.ask_title(self.item, {"title": "Show the total with VAT\nmore"})
         ap.set_title(s, self.item, self.pr("Show the total"))
-        self.assertEqual([a[-1] for a in self.gh], ["Show the total with VAT"])
+        self.assertEqual([a[-1] for a in self.gh], ["title=Show the total with VAT"])
 
     def test_a_pr_of_another_account_or_in_a_repo_that_is_not_mine_keeps_its_title(self):
         ap.set_title(self.state(), self.item, self.pr("theirs", login="someone"))
@@ -319,12 +327,12 @@ class UnholdTests(Loop):
         self.addCleanup(lambda: base.remove_tree(ap.item_file(self.key, "")))
         self.addCleanup(lambda: base.exists(ap.STATE) and base.forget(ap.STATE))
 
-    def held(self, *watch):
+    def held(self, *watch, **result):
         s = self.state()
         s["items"][self.key] = {"key": self.key, "title": "T", "repo": self.repo, "stage": "ready", "pr": PR, "prChecked": "x"}
         ap.save(s)
         os.makedirs(ap.item_file(self.key, ""), exist_ok=True)
-        ap.write(ap.item_file(self.key, "result.json"), json.dumps({"watchOut": list(watch)}))
+        ap.write(ap.item_file(self.key, "result.json"), json.dumps({"watchOut": list(watch), **result}))
 
     def unhold(self, url=None, why=None):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -378,6 +386,103 @@ class UnholdTests(Loop):
                 with self.assertRaises(SystemExit):
                     self.unhold(url, why)
                 self.assertEqual(self.watch(), watch)
+
+    def held_by_the_loop(self, reviewed="a" * 40):
+        """A draft the loop keeps for its one step; `gh` calls land in `self.calls`."""
+        self.calls, self.ready_code = [], 0
+        ap.run = lambda args, timeout=120, cwd=None, env=None: (self.calls.append(args), (self.ready_code, "", "no"))[1]
+        self.held("Before the merge: set the secret", stage="build", published=False, heldDraft=True,
+                  draftBecause="held", reviewClean=reviewed, reviewedTo=reviewed)
+
+    def result(self):
+        return ap.load_json(ap.item_file(self.key, "result.json"), {})
+
+    def test_clearing_the_hold_publishes_the_draft_the_loop_kept(self):
+        self.held_by_the_loop()
+        self.assertIn(f"{PR} is published", self.unhold(why="no step needed"))
+        self.assertEqual(self.calls, [["gh", "pr", "ready", PR]])
+        res = self.result()
+        self.assertEqual((res["published"], res["draftBecause"], "heldDraft" in res), (True, "", False))
+
+    def test_the_draft_stays_when_the_review_does_not_cover_the_head(self):
+        self.held_by_the_loop()
+        res = self.result()
+        res["reviewClean"] = ""
+        ap.write(ap.item_file(self.key, "result.json"), json.dumps(res))
+        self.assertIn("stays a draft: no finished review", self.unhold(why="no step needed"))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.result()["published"], False)
+        self.assertFalse(any(ap.holds_merge(w) for w in self.watch()))
+
+    def test_a_failed_publish_clears_nothing(self):
+        self.held_by_the_loop()
+        self.ready_code, before = 1, self.result()
+        with self.assertRaises(SystemExit):
+            self.unhold(why="no step needed")
+        self.assertEqual(self.result(), before)
+
+    def test_clearing_the_hold_leaves_a_draft_its_chat_kept(self):
+        self.held_by_the_loop()
+        res = self.result()
+        del res["heldDraft"]
+        ap.write(ap.item_file(self.key, "result.json"), json.dumps(res))
+        self.unhold(why="no step needed")
+        self.assertEqual((self.calls, self.result()["draftBecause"]), ([], "held"))
+
+
+class HeldDraftTests(Loop):
+    """A PR whose result holds a step of yours is a draft when its stage ends."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, ap, "run", ap.run)
+        self.calls, self.undo_code = [], 0
+        ap.run = lambda args, timeout=120, cwd=None, env=None: (self.calls.append(args), (self.undo_code, "", "no"))[1]
+        self.key = "repo-held"
+        self.addCleanup(lambda: base.remove_tree(ap.item_file(self.key, "")))
+
+    def finish(self, draft=False, stage="build", watch=("Before the merge: set the secret",), **result):
+        s = self.state()
+        item = s["items"][self.key] = {"key": self.key, "title": "T", "repo": self.repo, "stage": stage, "history": [],
+                                       "chat": {"id": "c1", "stage": stage}}
+        self.fake.prs[PR] = {"url": PR, "state": "OPEN", "isDraft": draft, "headRefName": "f", "baseRefName": "main"}
+        os.makedirs(ap.item_file(self.key, ""), exist_ok=True)
+        ap.write(ap.item_file(self.key, "result.json"), json.dumps(
+            {"stage": stage, "pr": PR, "published": not draft, "draftBecause": "", "reviewClean": "a" * 40,
+             "watchOut": list(watch), **result}))
+        ap.finish_stage(s, item)
+        return s, item, ap.load_json(ap.item_file(self.key, "result.json"), {})
+
+    def test_a_published_pr_with_a_step_of_yours_goes_back_to_draft(self):
+        for stage in ("build", "change"):
+            with self.subTest(stage):
+                self.calls = []
+                s, item, res = self.finish(stage=stage)
+                self.assertEqual(self.calls, [["gh", "pr", "ready", PR, "--undo"]])
+                self.assertEqual((item["stage"], res["published"], res["heldDraft"]), ("ready", False, True))
+                self.assertIn("holds it for you: Before the merge", res["draftBecause"])
+                self.assertIn(f"{self.key} {PR} draft", " ".join(map(str, s["inbox"])))
+
+    def test_a_draft_its_chat_left_for_the_step_is_marked_and_not_touched(self):
+        _, _, res = self.finish(draft=True)
+        self.assertEqual((self.calls, res["heldDraft"]), ([], True))
+
+    def test_unhold_may_not_publish_a_draft_with_its_own_reason_or_no_finished_review(self):
+        _, _, res = self.finish(draft=True, draftBecause="a finding is open")
+        self.assertEqual((res["heldDraft"], res["draftBecause"]), (False, "a finding is open"))
+        _, _, res = self.finish(reviewClean="")  # published with no finished review: `unhold` says why it stays a draft
+        self.assertEqual((res["published"], res["heldDraft"]), (False, True))
+        self.assertIn("no finished review", ap.review_refusal(self.repo, res, "a" * 40))
+
+    def test_without_a_step_of_yours_the_pr_stays_published(self):
+        _, item, res = self.finish(watch=("Before the merge: nothing.", "Check the page after the merge"))
+        self.assertEqual((self.calls, item["stage"], res["published"], "heldDraft" in res), ([], "ready", True, False))
+
+    def test_the_item_is_held_while_the_draft_cannot_be_set(self):
+        self.undo_code = 1
+        _, item, res = self.finish()
+        self.assertEqual((item["stage"], res["published"]), ("build", True))
+        self.assertIn("setting it to draft failed", item["held"])
 
 
 if __name__ == "__main__":

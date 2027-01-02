@@ -1,5 +1,7 @@
 """A hook gets its input as UTF-8. Under `python -I` on Windows, text on stdin is read in the code page of the PC instead, so
 a name such as `Łódź` would come in wrong, or stop the hook."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import re

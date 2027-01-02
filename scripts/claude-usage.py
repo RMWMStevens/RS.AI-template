@@ -83,6 +83,7 @@ WRITE_5M, WRITE_1H = 1.25, 2.0  # cache write price as a multiple of the input p
 FAST_FACTOR = 2.0  # every model with a fast mode costs twice the standard price in it
 WEB_SEARCH_USD = 0.01  # per search
 COLD_WRITE_TOKENS = 20_000  # a write this big, larger than the cache read, rebuilt the cache
+KEEP_REPORTS = 60  # days a full report stays in --out-dir
 IDLE_GAP_SECONDS = 300  # a rebuild after this long without a call counts as "after an idle gap" (the shortest cache life)
 COLD_CAUSES = ("first call", "after compaction", "after an idle gap", "other")
 
@@ -121,6 +122,47 @@ def usd(model, usage, speed, prompt=None):
     return cost + searches * WEB_SEARCH_USD
 
 
+def reply_of(rec):
+    """(key, rank) of an assistant record that carries usage, else None. A reply is written once per content block, and a
+    fork or a resumed chat can copy it into another file: count it once, the copy with the most tokens, the main chat's
+    on a tie."""
+    msg = rec.get("message") or {}
+    usage = msg.get("usage")
+    if not usage or msg.get("model") == "<synthetic>":
+        return None
+    size = sum(usage.get(k) or 0 for k in ("output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return (msg.get("id") or rec.get("uuid"), rec.get("requestId")), (size, not rec.get("isSidechain"))
+
+
+def chat_usd(paths):
+    """(list price of the replies in these transcripts, each counted once; the models with no known price). A file that
+    is not there counts as empty."""
+    replies = {}
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"usage"' not in line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:  # a line still being written
+                        continue
+                    found = reply_of(rec) if rec.get("type") == "assistant" else None
+                    if found and (found[0] not in replies or found[1] > replies[found[0]][0]):
+                        replies[found[0]] = (found[1], rec["message"])
+        except FileNotFoundError:
+            continue
+    total, unpriced = 0.0, set()
+    for _, msg in replies.values():
+        cost = usd(msg.get("model") or "?", msg["usage"], msg["usage"].get("speed"))
+        if cost is None:
+            unpriced.add(msg.get("model") or "?")
+        else:
+            total += cost
+    return total, unpriced
+
+
 def short_hash(value):
     return hashlib.sha256(value.encode()).hexdigest()[:8] if value else None
 
@@ -144,7 +186,7 @@ def primary_folder(config):
 def transcript_folders():
     """[(projects folder, label, accountUuid of the login in that folder)]: ~/.claude, or CLAUDE_CONFIG_DIR. An add-on
     can add folders. Only labels and short hashes ever leave this script: no email, organisation name or chat title.
-    transcript-stats.py and scripts/mine-chats.py load this and `account_label`, so the rule is written once."""
+    transcript-stats.py and an add-on's chat miner load this and `account_label`, so the rule is written once."""
     return [primary_folder(os.environ.get("CLAUDE_CONFIG_DIR"))]
 
 
@@ -362,7 +404,7 @@ class Work:
 
 def vibe_usage():
     """Returns the module of scripts/vibe-usage.py, loaded by path like that script loads vibe_store.py."""
-    path = Path(__file__).resolve().parents[2] / "scripts" / "vibe-usage.py"
+    path = Path(__file__).resolve().parent / "vibe-usage.py"
     spec = importlib.util.spec_from_file_location("vibe_usage", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -402,16 +444,20 @@ def vibe_work_seconds(folder, read_json):
 
 def autopilot_steps():
     """Returns {Vibe chat id: kind} from the exit.json of each autopilot Vibe step: a build or fix step is build (or
-    change), a review step is review."""
+    change), a review step is review. A Vibe check counts for the stage that started it."""
     home = os.environ.get("RS_AUTOPILOT_HOME") or str(Path.home() / ".rs-autopilot")
     steps = {}
+
+    def read_exit(path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"error: cannot read {path} ({exc}): the autopilot's Vibe exit.json changed, update autopilot_steps in this script.")
+
     for folder in sorted(Path(home, "items").glob("*/vibe")):
         stage = "build"  # a fix round belongs to the build or change step before it
         for path in sorted(folder.glob("*/exit.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                sys.exit(f"error: cannot read {path} ({exc}): the autopilot's Vibe exit.json changed, update autopilot_steps in this script.")
+            data = read_exit(path)
             phase = path.parent.name.split("-", 1)[-1]
             if not phase.startswith(("review", "fix", "checks")):
                 stage = "change" if phase.startswith("change") else "build"
@@ -419,12 +465,14 @@ def autopilot_steps():
             if data.get("sessionId"):  # a run that never started Vibe (not installed) has no chat
                 steps[data["sessionId"]] = f"{kind} (stage)"  # a resumed step reuses its chat, and the chat has all its runs
     for path in sorted(Path(home, "reviews").glob("*/vibe/exit.json")):  # a RS.AI review round on Vibe
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            sys.exit(f"error: cannot read {path} ({exc}): the autopilot's Vibe exit.json changed, update autopilot_steps in this script.")
+        data = read_exit(path)
         if data.get("sessionId"):
             steps[data["sessionId"]] = "review (stage)"
+    for path in sorted(Path(home, "vibe-checks").glob("*/*/run/exit.json")):
+        data = read_exit(path)
+        if data.get("sessionId"):
+            stage = path.parts[-3].split("-")[2]  # the run's folder: {date}-{time}-{stage}-{name}-{random}
+            steps[data["sessionId"]] = f"{stage} (stage)"
     return steps
 
 
@@ -558,17 +606,12 @@ def collect(args):
         elif kind == "cost-state" and sid:
             sessions[sid]["cost_state_usd"] = rec.get("totalCostUSD")
         elif kind == "assistant":
-            msg = rec.get("message") or {}
-            usage = msg.get("usage")
-            if not usage or msg.get("model") == "<synthetic>":
+            found = reply_of(rec)
+            if not found:
                 continue
-            # A reply is written once per content block, and a fork or a resumed chat can copy it
-            # into another file. Count it once: the copy with the most tokens, the main chat's on a tie.
-            key = (msg.get("id") or rec.get("uuid"), rec.get("requestId"))
+            key, rank = found
             owners[key].add(sid)
             rec["_chat"] = chat_of(path)
-            size = sum(usage.get(k) or 0 for k in ("output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
-            rank = (size, not rec.get("isSidechain"))
             if key not in replies or rank > replies[key][0]:
                 replies[key] = (rank, rec)
 
@@ -715,6 +758,10 @@ def collect(args):
     stem.with_suffix(".json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     markdown = render(report)
     stem.with_suffix(".md").write_text(markdown, encoding="utf-8")
+    oldest = f"{datetime.now() - timedelta(days=KEEP_REPORTS):%Y%m%d}"
+    for old in out_dir.glob(f"*-{args.device}.*"):  # they name folders and chats, so they do not stay for good
+        if re.fullmatch(rf"\d{{8}}-{re.escape(args.device)}\.(?:json|md)", old.name) and old.name[:8] < oldest:
+            old.unlink()
     for day, d in report["per_day"].items():  # short, so a chat that runs it reads little
         print(f"{day}: {money(d['total']['usd'])}, {d['total']['requests']} requests")
     print(f"Oldest reply in the chats read: {first_reply}. Written: {stem.with_suffix('.json')} and .md\n")
@@ -989,7 +1036,7 @@ def main():
     {"collect": collect, "compare": compare, "history": history}[args.command](args)
 
 
-for _addon in sorted((Path(__file__).resolve().parents[2] / "addons").glob("*/claude_usage.py")):
+for _addon in sorted((Path(__file__).resolve().parents[1] / "addons").glob("*/claude_usage.py")):
     exec(compile(_addon.read_text(encoding="utf-8"), str(_addon), "exec"), globals())
 
 

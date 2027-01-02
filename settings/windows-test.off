@@ -1,0 +1,1 @@
+While this file is here, the Windows test is off: no task and no merge waits for it. To turn it on: `addons/windows-test/README.md` → Set it up.

@@ -31,14 +31,15 @@ CUT_OFF = "a removal of it was cut off, and `claude rm` cannot finish it: delete
 RM_LIMIT = 600  # seconds for one `claude rm`: it deletes the chat's scratch files too
 
 
-def load_run():
-    spec = importlib.util.spec_from_file_location("run_tree", HERE / "run_tree.py")
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.outcome
+    return module
 
 
-run = load_run()
+run = load("run_tree").outcome
+git_work = load("git_work")
 
 
 def autopilot_folder():
@@ -71,48 +72,43 @@ def autopilot_text(folder):
 
 
 def look(folder):
-    """(time of the newest change, the git checkouts) in a chat's folder. Links are not followed."""
-    newest, checkouts, todo = 0, [], [str(folder)]
-    while todo:
-        path = todo.pop()
-        with os.scandir(path) as entries:
-            for e in entries:
-                if e.name == ".git":
-                    checkouts.append(path)
-                if e.is_symlink() or e.is_junction():
-                    continue
-                if e.is_dir():
-                    todo.append(e.path)
-                else:
-                    newest = max(newest, e.stat().st_mtime)
-    return newest, checkouts
+    """(time of the newest change, the git repos) in a chat's folder, each repo as (path, bare): a folder with a `.git`, or
+    one that is a git folder by itself (`bare`). Links are not followed."""
+    newest, repos = 0, []
+    for path, entries in git_work.walk(str(folder)):
+        if git_work.is_bare(path, {e.name: e for e in entries}):
+            repos.append((path, True))
+        for e in entries:
+            if e.name == ".git":
+                repos.append((path, False))
+            if not (e.is_symlink() or e.is_junction() or e.is_dir()):
+                newest = max(newest, e.stat().st_mtime)
+    return newest, repos
 
 
-def unsaved(checkout, chat):
-    """Why the git work in `checkout` may exist nowhere else, or "". A repo with no `origin`, or with one inside the chat's
-    own folder, is test data."""
-    def git(*args):
-        return run(["git", "--no-optional-locks", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "-C", checkout, *args], 60)
-
-    _, origin, err = git("config", "--get", "remote.origin.url")
+def unsaved(repo, chat, bare=False):
+    """Why the git work in `repo` may exist nowhere else, or "". A repo with no `origin`, or with one inside the chat's own
+    folder, is test data."""
+    at = [f"--git-dir={repo}"] if bare else ["-C", repo]
+    _, origin, err = git_work.outcome(*at, "config", "--get", "remote.origin.url")
     if err:
-        return f"git config failed in {checkout}: {err[:200]}"
+        return f"git config failed in {repo}: {err[:200]}"
     if not origin:
         return ""
     if os.path.normcase(os.path.abspath(origin)).startswith(os.path.normcase(os.path.abspath(chat)) + os.sep):
         return ""
-    code, out, err = git("status", "--porcelain")
-    if code != 0:
-        return f"git status failed in {checkout}: {err[:200]}"
-    if out:
-        return f"uncommitted changes in {checkout}"
-    # In a worktree of another repo these would name that repo's branches and stash, which stay. The glob gives no error
-    # in a repo without a stash
-    own = [] if os.path.isfile(os.path.join(checkout, ".git")) else ["--branches", "--glob=refs/stas[h]"]
-    code, out, err = git("log", "--oneline", "HEAD", *own, "--not", "--remotes")
-    if code != 0:
-        return f"git log failed in {checkout}: {err[:200]}"
-    return f"commits that are on no remote in {checkout}" if out else ""
+    if bare:
+        revs = ["--all"]
+    else:
+        # In a worktree of another repo these would name that repo's branches and stash, which stay. The glob gives no error
+        # in a repo without a stash
+        own = [] if os.path.isfile(os.path.join(repo, ".git")) else ["--branches", "--glob=refs/stas[h]"]
+        revs = ["HEAD", *own]
+    try:
+        lost = git_work.unsaved(repo, [*revs, "--not", "--remotes"], bare)
+    except OSError as e:
+        return f"git could not tell what is saved in {repo}: {str(e)[:200]}"
+    return f"{lost} in {repo}" if lost else ""
 
 
 def why_kept(chat, now, in_use, pins):
@@ -124,7 +120,7 @@ def why_kept(chat, now, in_use, pins):
                 return None
             if now - file.stat().st_mtime < DAYS * 86400:
                 return None
-        newest, checkouts = look(chat)
+        newest, repos = look(chat)
     except (OSError, ValueError, AttributeError) as e:
         return f"its folder could not be read: {e}"
     if now - newest < DAYS * 86400:
@@ -133,7 +129,7 @@ def why_kept(chat, now, in_use, pins):
         return "it is pinned"
     if chat.name in in_use:
         return "an RS Autopilot item that is not finished names it"
-    if why := next((why for c in checkouts if (why := unsaved(c, chat))), ""):
+    if why := next((why for path, bare in repos if (why := unsaved(path, chat, bare))), ""):
         return why
     return "" if ended else f"{CUT_OFF} {chat}"
 
@@ -143,7 +139,7 @@ def remove(claude, home, chat):
     env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
     if os.path.basename(home) != ".claude":
         env["CLAUDE_CONFIG_DIR"] = home
-    # At normal priority, as in autopilot.py's run_claude: a Claude daemon it starts also runs my own background chats
+    # At normal priority, as in autopilot_body.py's run_claude: a Claude daemon it starts also runs my own background chats
     code, out, err = run([claude, "rm", chat.name], RM_LIMIT, env=env,
                          flags=subprocess.NORMAL_PRIORITY_CLASS if os.name == "nt" else 0)
     if code == 0 and not chat.exists():
