@@ -204,7 +204,7 @@ def under(path, folder):
 
 
 def process_images():
-    return load("pc", HERE / "autopilot" / "pc.py").process_images()
+    return load("pc", HERE / "autopilot" / ("pc.py" if os.name == "nt" else "pc_linux.py")).process_images()
 
 
 def stage_programs(folder):
@@ -333,7 +333,8 @@ def update(folder):
     try:
         uv = uv_command()
         if not uv:
-            raise Problem("uv", "uv is not on PATH, so Vibe is not updated: `winget install --id astral-sh.uv --exact`")
+            how = "winget install --id astral-sh.uv --exact" if os.name == "nt" else "curl -LsSf https://astral.sh/uv/install.sh | sh"
+            raise Problem("uv", f"uv is not on PATH, so Vibe is not updated: `{how}`")
         newest = state["newest"] = newest_release(uv)
         if newest != state.get("version") or not current(folder=folder):
             install(uv, folder, newest)

@@ -1,4 +1,6 @@
 """Tests for scripts/mine-chats.py, on made-up transcripts in a temporary home."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import importlib.util
 import json
 import os
@@ -82,6 +84,39 @@ class MineChatsTest(unittest.TestCase):
         self.assertIn(PROJECT, result.stdout)
         self.assertIn(f"4 messages in 1 chats since {SINCE}", result.stderr)
         self.assertNotIn("repeats", result.stderr)
+
+    def test_leaves_out_the_prompts_of_the_autopilot(self):
+        stages = ("design", "build", "change", "ask", "fix", "screens")
+        prompts = [f"Autopilot, Tide chart ({stage}): work on the walrus" for stage in stages]
+        prompts.append("  Review branch `tide-chart` (worktree `C:/walrus`), head abc")
+        typed = ["Autopilot, please pause the tide chart", "Autopilot, Tide chart (paint): a new idea",
+                 "Review branch `tide-chart` for me", "Why did it say Autopilot, Tide chart (fix): twice?"]
+        self.write_chat("only", [user(text, number) for number, text in enumerate(prompts + typed)])
+
+        result = self.mine(SINCE)
+
+        self.assertNotIn("walrus", result.stdout)
+        for text in typed:
+            self.assertIn(f"- {DAY}: {text}", result.stdout)
+        self.assertIn("4 messages in 1 chats", result.stderr)
+
+    def test_leaves_out_sdk_and_typed_test_prompts(self):
+        kept = ("Keep a missing field.", "Keep another source.", "Reply with OK. Really?",
+                "Please First run this Bash command later.", "Please Load the PushNotification later.")
+        dropped = ("Drop the SDK prompt.", "Reply with OK.", "First run this Bash command now",
+                   "Load the PushNotification now")
+        entries = [user(kept[0], 1), user(kept[1], 2, promptSource="human"), user(dropped[0], 3, promptSource="sdk")]
+        entries += [user(text, number) for number, text in enumerate((*kept[2:], *dropped[1:]), 4)]
+        self.write_chat("only", entries)
+
+        result = self.mine(SINCE)
+
+        lines = result.stdout.splitlines()
+        for text in kept:
+            self.assertIn(f"- {DAY}: {text}", lines)
+        for text in dropped:
+            self.assertNotIn(f"- {DAY}: {text}", lines)
+        self.assertIn("5 messages in 1 chats", result.stderr)
 
     def test_prints_a_repeated_message_once(self):
         question = user("Where do the backup logs go?", 1)

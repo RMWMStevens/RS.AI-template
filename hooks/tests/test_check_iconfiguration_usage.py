@@ -4,6 +4,8 @@ Tests for check-iconfiguration-usage.py.
 Run from the RS.AI folder:  python hooks/tests/run_parallel.py
 """
 
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import runpy

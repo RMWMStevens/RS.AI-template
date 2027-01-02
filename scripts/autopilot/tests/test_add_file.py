@@ -1,4 +1,6 @@
 """Tests of add_file.py: run as the chats run it, on throwaway git repos, with a home folder of its own."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import glob
 import json
 import os
@@ -10,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "hooks" / "tests"))
-from git_fixture import remove_tree, turn_off_git_maintenance  # noqa: E402
+from git_fixture import copy_repos, remove_tree, turn_off_git_maintenance  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "autopilot" / "add_file.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -27,10 +29,25 @@ TERM = "Contoso Bakery"
 
 class AddFileTests(unittest.TestCase):
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
+        """The repo and its worktree, built once: each test gets a copy."""
         turn_off_git_maintenance()
+        cls.template = os.path.realpath(tempfile.mkdtemp(prefix="add-file-template-"))
+        cls.addClassCleanup(remove_tree, cls.template)
+        repo = os.path.join(cls.template, "repo")
+        os.makedirs(repo)
+        Path(repo, ".gitignore").write_bytes(b"ignored/\n")
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-q", "-m", "start"),
+                     ("worktree", "add", "-q", "-b", "feature", os.path.join(cls.template, "trees", "feature"))):
+            subprocess.run(["git", "-C", repo, "-c", f"user.email={EMAIL}", "-c", "user.name=Jane Example", *args],
+                           check=True, env=env, capture_output=True)
+
+    def setUp(self):
         self.top = os.path.realpath(tempfile.mkdtemp(prefix="add-file-"))
         self.addCleanup(remove_tree, self.top)
+        copy_repos(self.template, self.top)
         self.home = self.folder("home")
         self.env = {**os.environ, "USERPROFILE": self.home, "HOME": self.home,
                     "GIT_CONFIG_GLOBAL": os.path.join(self.home, "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
@@ -38,12 +55,7 @@ class AddFileTests(unittest.TestCase):
         self.put(os.path.join(self.home, "gitconfig"),
                  f"[user]\n\temail = {EMAIL}\n\tname = Jane Example\n[init]\n\tdefaultBranch = main\n".encode())
         self.repo = self.folder("repo")
-        self.git(self.repo, "init", "-q")
-        self.put(os.path.join(self.repo, ".gitignore"), b"ignored/\n")
-        self.git(self.repo, "add", ".")
-        self.git(self.repo, "commit", "-q", "-m", "start")
         self.tree = os.path.join(self.top, "trees", "feature")
-        self.git(self.repo, "worktree", "add", "-q", "-b", "feature", self.tree)
         self.dest = self.folder("trees", "feature", "assets")
         self.auto = self.folder("autopilot")
         self.item = self.folder("autopilot", "items", "k")

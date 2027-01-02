@@ -1,8 +1,10 @@
-"""Tests for projects/claude-improvement/claude-usage.py.
+"""Tests for scripts/claude-usage.py.
 
 Each test runs `collect` the way /rs:improve does, on a throwaway home with synthetic transcripts, and reads the
 files it writes. Nothing reads this PC's ~/.claude.
 """
+
+import own_home  # noqa: F401  (first: the empty home of this run)
 
 import csv
 import importlib.util
@@ -22,7 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vibe_store_fixture import make_session  # noqa: E402
 
-SCRIPT = Path(__file__).resolve().parent.parent.parent / "projects" / "claude-improvement" / "claude-usage.py"
+SCRIPT = Path(__file__).resolve().parent.parent.parent / "scripts" / "claude-usage.py"
 EMAIL, ORG = "jane@example.test", "Acme Synthetic Org"
 PRIMARY_UUID, OLD_UUID = "uuid-primary-0001", "uuid-old-login-0003"
 
@@ -115,6 +117,18 @@ class UsageCase(unittest.TestCase):
 
 
 class ClaudeUsageTests(UsageCase):
+    def test_a_full_report_goes_after_60_days_and_nothing_else_does(self):
+        self.login(self.home / ".claude.json", PRIMARY_UUID)
+        self.chat(self.home / ".claude", "a", [owner("a", PRIMARY_UUID), reply("a", 1)])
+        self.out.mkdir(parents=True, exist_ok=True)
+        recent = f"{datetime.now() - timedelta(days=30):%Y%m%d}-desk.md"
+        for name in ("20250101-desk.md", "20250101-desk.json", "20250101-laptop.md", "20250101-desk-summary.json", "notes-desk.md", recent):
+            (self.out / name).write_text("{}", encoding="utf-8")
+        self.assertEqual(self.run_collect().returncode, 0)
+        today = f"{datetime.now():%Y%m%d}-desk"
+        self.assertEqual({p.name for p in self.out.iterdir()},
+                         {"20250101-laptop.md", "20250101-desk-summary.json", "notes-desk.md", recent, f"{today}.json", f"{today}.md"})
+
     def test_with_one_account_the_history_row_is_as_it_always_was(self):
         primary = self.home / ".claude"
         self.login(self.home / ".claude.json", PRIMARY_UUID)
@@ -380,6 +394,14 @@ class ClaudeUsageTests(UsageCase):
         (folder / "exit.json").write_text(json.dumps({"sessionId": "ffffffff-1"}), encoding="utf-8")
         with mock.patch.dict(os.environ, {"RS_AUTOPILOT_HOME": str(self.home)}):
             self.assertEqual(load_script().autopilot_steps(), {"ffffffff-1": "review (stage)"})
+
+    def test_a_vibe_check_counts_for_the_stage_that_started_it(self):
+        for n, (stage, name) in enumerate((("build", "my-change-proof"), ("change", "live"))):
+            folder = self.home / "vibe-checks" / "app-feature" / f"20260101-1200-{stage}-{name}-abc" / "run"
+            folder.mkdir(parents=True)
+            (folder / "exit.json").write_text(json.dumps({"sessionId": f"eeeeeeee-{n}"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"RS_AUTOPILOT_HOME": str(self.home)}):
+            self.assertEqual(load_script().autopilot_steps(), {"eeeeeeee-0": "build (stage)", "eeeeeeee-1": "change (stage)"})
 
     def test_a_vibe_chat_from_before_the_days_that_went_on_in_them_counts_on_its_last_day(self):
         (self.home / "sessions" / "s1" / "chunks").mkdir(parents=True)

@@ -1,4 +1,6 @@
 """Runs hooks/check-fork-size.py the way Claude Code starts it, against throwaway transcripts."""
+import own_home  # noqa: F401  (first: the empty home of this run)
+
 import json
 import os
 import shutil
