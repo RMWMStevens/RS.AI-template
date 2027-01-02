@@ -73,6 +73,6 @@ Input: $ARGUMENTS
    - `Screens:` is `none`, or one line per screen in the format of the `Screens:` part in `scripts/autopilot/rules/screens.md` → Before the build.
    - Keep the `Stored data:` line only when step 3 calls for it.
    - Each decision is one line, max 250 characters.
-   - Repo with decision records: also write every decision of mine (an answered question or my own words) to `## Decisions`, flagged as mine, with the question, all options, why, and whether it can be reversed. These may pass 250 characters. The build writes pages from them, and the trim after merge (step 6 of `rules/way-of-working.md`) cuts them.
+   - Repo with decision records: also write every decision of mine (an answered question or my own words) to `## Decisions`, flagged as mine, with the question, all options, why, and whether it can be reversed. These may pass 250 characters. The build writes pages from them, and the trim after merge (`context/pull-request.md`) cuts them.
    - Not known whether the repo keeps records: ask once, as `context/doc-templates.md` → Decision record page says.
 6. **Stop.** Report the note path and requirements briefly. Next comes planning, in the shape of `context/plan.md`. Do not start coding.

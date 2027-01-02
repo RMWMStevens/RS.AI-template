@@ -143,6 +143,7 @@ class BuilderReposTests(unittest.TestCase):
             "git": """#!/bin/bash
         if [ "$1 $2 $3" = "config --global user.name" ]; then echo "Test User"; fi
         if [ "$1" = "-C" ] && [ "$3" = "branch" ]; then echo main; fi
+        if [ "$1" = "-C" ] && [ "$3" = "remote" ]; then echo https://github.com/testowner/RS.AI.git; fi
         if [ "$1" = "-C" ]; then echo "git $3 ${5:-}" >>"$T/calls"; fi
         exit 0
         """,

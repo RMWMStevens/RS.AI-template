@@ -230,8 +230,8 @@ class PythonwPathTests(unittest.TestCase):
 
 
 class VibeConfigTests(unittest.TestCase):
-    """`setup.py --vibe` turns Vibe's usage data off and lets its file tools use the inbox: nothing else in a config.toml
-    of your own changes."""
+    """`setup.py --vibe` turns Vibe's usage data off and lets its file tools use the inbox: setup.py's own part changes nothing else in a
+    config.toml of your own (addons/vibe-defaults adds more)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="rs-setup-vibe-config-"))
@@ -244,7 +244,8 @@ class VibeConfigTests(unittest.TestCase):
 
     def write(self) -> str:
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            setup.write_vibe_config()
+            # setup.py's own part: the template's add-on (addons/vibe-defaults) adds its settings around it
+            setup.vibe_config_without_defaults()
         return out.getvalue()
 
     def settings(self) -> dict:

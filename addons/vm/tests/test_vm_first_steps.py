@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "first-steps.sh"
-COPY = "jane-doe/my-setup"  # the setup repository; the stand-in also allows its two optional siblings
+COPY = "jane-doe/my-setup"  # the setup repository; the stand-in also allows its two optional repositories
 
 STAND_INS = {
     "gh": f"""echo "gh $*" >>"$T/calls"
@@ -17,16 +17,17 @@ if [ "$1 $2" = "api user" ]; then echo jane-doe; exit 0; fi
 if [ "$1 $2" = "repo clone" ]; then
     case "$3" in
         "{COPY}") mkdir -p "$4/hooks" && : >"$4/hooks/check-deletes.py";;
-        "jane-doe/RS.AI.Gallery"|"jane-doe/RS.AI.Ref")
-            if [ -n "${{GALLERY_FAILS:-}}" ] && [ "$3" = "jane-doe/RS.AI.Gallery" ]; then
+        "{COPY}.Gallery"|"{COPY}.Ref")
+            if [ -n "${{GALLERY_FAILS:-}}" ] && [ "$3" = "{COPY}.Gallery" ]; then
                 echo "fake gh: no access to $3" >&2; exit 1
             fi
             mkdir -p "$4";;
         *) echo "fake gh: no access to $3" >&2; exit 1;;
     esac
 fi""",
-    "git": """if [ "$1 $2 $3" = "config --global user.name" ]; then echo "Test User"; fi
-if [ "$1" = "-C" ] && [ "$3" = "branch" ]; then echo main; fi""",
+    "git": f"""if [ "$1 $2 $3" = "config --global user.name" ]; then echo "Test User"; fi
+if [ "$1" = "-C" ] && [ "$3" = "branch" ]; then echo main; fi
+if [ "$1" = "-C" ] && [ "$3" = "remote" ]; then echo "https://github.com/{COPY}.git"; fi""",
     "claude": "",
     # Exit code 2 is what the delete check gives when it blocks
     "python": '[ "$1" != "-I" ] || exit 2',
@@ -74,8 +75,8 @@ class CloneStepTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(self.clones(calls), [
             f"gh repo clone {COPY} {self.home}/dev/RS.AI",
-            f"gh repo clone jane-doe/RS.AI.Gallery {self.home}/dev/RS.AI.Gallery",
-            f"gh repo clone jane-doe/RS.AI.Ref {self.home}/dev/RS.AI.Ref",
+            f"gh repo clone {COPY}.Gallery {self.home}/dev/RS.AI.Gallery",
+            f"gh repo clone {COPY}.Ref {self.home}/dev/RS.AI.Ref",
         ])
         self.assertIn("builder-repos", calls)
         self.assertIn("Done.", done.stdout)
@@ -83,7 +84,7 @@ class CloneStepTests(unittest.TestCase):
     def test_an_optional_clone_failure_does_not_stop_the_other_or_setup(self):
         done, calls = self.run_script(f"{COPY}\n", GALLERY_FAILS="1")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("No RS.AI.Gallery: create it, or give the token access to it, to turn on this optional copy.",
+        self.assertIn("No my-setup.Gallery: create it, or give the token access to it, to turn on this optional copy.",
                       done.stdout)
         self.assertFalse((self.home / "dev/RS.AI.Gallery").exists())
         self.assertTrue((self.home / "dev/RS.AI.Ref").is_dir())

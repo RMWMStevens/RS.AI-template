@@ -52,11 +52,13 @@ if command -v claude >/dev/null; then
     target=$(python ~/dev/RS.AI/scripts/main_check.py ~/dev/RS.AI) ||
         { echo "   STOPPED: RS.AI was not updated. Do what the line above says, then run first-steps again."; exit 1; }
     git -C ~/dev/RS.AI rebase --autostash "$target" || exit 1
-    # Optional private picture and reference repos, named from this setup's destination folder
-    for repo in RS.AI.Gallery RS.AI.Ref; do
-        if [ ! -d "$HOME/dev/$repo" ]; then
-            gh repo clone "$owner/$repo" "$HOME/dev/$repo" ||
-                echo "   No $repo: create it, or give the token access to it, to turn on this optional copy."
+    # Optional private picture and reference repos: named after this setup's repository on GitHub, and cloned beside
+    # ~/dev/RS.AI under the folder's own name, which is where scripts/gallery.py looks
+    name=$(basename -s .git "$(git -C ~/dev/RS.AI remote get-url origin)")
+    for kind in Gallery Ref; do
+        if [ ! -d "$HOME/dev/RS.AI.$kind" ]; then
+            gh repo clone "$owner/$name.$kind" "$HOME/dev/RS.AI.$kind" ||
+                echo "   No $name.$kind: create it, or give the token access to it, to turn on this optional copy."
         fi
     done
     # The name of this computer in RS.AI's history files: the same as its SSH name on the PC

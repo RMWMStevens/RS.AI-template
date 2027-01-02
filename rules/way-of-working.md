@@ -51,22 +51,7 @@
 
 ## 4. Verify
 
-**Build and tests**
-
-- Clean build, no new warnings in touched code, all tests green.
-- Never pipe a test run into something that hides its exit code (such as `| tail`). Save output to a file and check the code, or use `set -o pipefail`.
-- Test interactive scripts with a harness that mocks the prompts (dot-source the script). Real prompts show on my screen even when stdout is redirected.
-
-**Proof per requirement**
-
-- Show each one on the running app (HTTP call, trigger, page check) with a verdict: pass / warn / fail. Skipped is warn, never pass.
-- Do all you can yourself, including seeding data, before you call a check manual. Give manual checks concrete steps and the expected outcome.
-- Seed data through the app's own intake (API, import, UI). Never edit its database or store: that tests a path that never happens for real.
-
-**UI**
-
-- Compare with the design reference at desktop and mobile widths.
-- For a changed screen, put a picture of the mockup next to one of the built screen. Fix clear differences in layout or order, and missing parts (autopilot: RS.AI's `scripts/autopilot/rules/screens.md`).
+Before you verify, call a check manual or push, read `context/verify.md` (in the RS.AI folder). What follows applies at any moment.
 
 **Processes**
 
@@ -86,10 +71,8 @@
 - Never use command substitution inside `-H`, or pass a `$TOKEN` variable as an argument.
 - The pipe carries the header, so send a body inline or from a file.
 
-**CI and production**
+**Production**
 
-- An expected CI run is missing: first check whether any run started after the push (other events, manual) before you blame something in the repo.
-- Warn me in chat before you push a commit whose CI is meant to fail: pushes go under my account, so GitHub mails me for each failed run.
 - No experiments in production. Test on dev; get production numbers from existing logs.
 - After a deploy, allow an hour of warm-up before you judge, and compare with the same earlier period. Restart production only if needed.
 
@@ -100,20 +83,4 @@
 
 ## 6. Pull request
 
-- Push and open a draft PR with `gh`. My repos have no second human reviewer, so your review is the review.
-- PR text is short:
-  - one sentence on what and why
-  - a verification part: each requirement marked ✅ verified, 🟡 partly or manual, or ⬜ not verified, with the commit
-  - the effect of a revert
-  - a heads-up only if needed (a setting, a step after merge)
-  - follow-ups inside a `<details>` block
-- No file lists, no "tests pass" filler, no empty headings. Paths in code formatting.
-- A human comment on my PR that concerns only docs or PR text: fix it right away.
-- To replace a PR or issue body: write the new text to a file with the branch in its name (parallel subagents share the scratch folder), check it is not empty, then overwrite. Piping a failed command into `gh pr edit --body-file -` would blank the text.
-
-**Trim and clean up**
-
-- After merge, without being asked: set the main checkout to `main`, pull, delete the branch and worktree.
-- Then trim a note in RS.AI's `projects/` to: feature, decisions (max 250 characters each, linking a decision record page), one line per finished step, and what is still unbuilt.
-- Check the note size (see Notes). If the work changed the project `README.md`, check its size too (`rules/core.md` → My own projects).
-- A note in the repo's own `notes/` is trimmed the same way inside the PR, before `gh pr ready`, so it merges with the code.
+- Before you open a PR, write PR or issue text, handle a review comment or clean up after a merge, read `context/pull-request.md` (in the RS.AI folder).

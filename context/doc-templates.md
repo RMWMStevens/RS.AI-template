@@ -134,7 +134,7 @@ Fix:
 ### When a record is due
 
 - Each decision the owner makes in design or build (answers a question or states something) gets a record in the same PR as the code.
-- A design chat has no PR. It puts each such decision in the note's `## Decisions`, flagged as the owner's, with all parts of the record. These lines may pass the 250-character limit until the trim in step 6 of `rules/way-of-working.md`. The build or change chat writes the pages from them.
+- A design chat has no PR. It puts each such decision in the note's `## Decisions`, flagged as the owner's, with all parts of the record. These lines may pass the 250-character limit until the trim that `context/pull-request.md` describes. The build or change chat writes the pages from them.
 - Your own small choices stay in the note's `## Decisions`. If one changes app behaviour and the owner might want it reversed, ask. The answer becomes a record.
 
 ### Page format

@@ -13,7 +13,7 @@ When I ask you to set RS.AI up (or `~/.claude/rules/rs-ai/` is missing):
 
 **The check:** the rule copies in `~/.claude/rules/rs-ai/`, the links `~/.claude/commands/rs` and `~/.claude/agents/rs`, and the RS.AI hooks in `~/.claude/settings.json`. When I ask whether the setup worked, do only this check. Never rerun setup just to verify.
 
-**Vibe:** run `python setup.py --vibe` after the setup when I ask for Vibe, or when `setup.py` prints that Vibe is installed but not set up. It needs Mistral Vibe installed, and writes `~/.vibe/AGENTS.md` and the guard `~/.vibe/hooks.toml`.
+**Vibe:** run `python setup.py --vibe` after the setup when I ask for Vibe, or when `setup.py` prints that Vibe is installed but not set up. It needs Mistral Vibe installed, and writes `~/.vibe/AGENTS.md` and the guard `~/.vibe/hooks.toml`. Unless `~/.vibe/config.toml` already names a mode or an agent, or limits them, it also makes my own Vibe chats start in Auto-approve, where Vibe asks nothing and the guards cannot see a delete by a script or program: tell me that, and how to switch to Accept edits (`README.md` → Mistral Vibe), before you run it.
 
 **AMD Software:** when `setup.py` prints that AMD Software tracks `python.exe`, give me the command it prints: I run it myself, because Windows asks for administrator rights.
 
